@@ -1,0 +1,74 @@
+# Konfigurasi Lavalink 4.x untuk Ashuna Music Bot.
+# Dipakai oleh service "lavalink" di Railway (lihat lavalink/Dockerfile).
+# Password dibaca dari env LAVALINK_PASSWORD (sama dengan yang dipakai bot);
+# kalau env tidak diisi, pakai nilai default di bawah ini.
+
+server:
+  port: 2333
+  address: 0.0.0.0
+
+plugins:
+  youtube:
+    enabled: true
+    allowSearch: true
+    allowDirectVideoIds: true
+    allowDirectPlaylistIds: true
+    # Urutan klien yang dicoba saat memuat stream audio. MUSIC (YouTube
+    # Music) paling penting untuk lagu — daftar klien default Lavalink
+    # tidak menyertakannya, padahal klien inilah yang paling sering lolos
+    # untuk konten musik.
+    clients:
+      - MUSIC
+      - ANDROID
+      - WEB
+      - WEBEMBEDDED
+      - ANDROID_VR
+      - TV
+      - MWEB
+    # Sign-in YouTube sekali (TV device flow) supaya video yang minta
+    # login tetap bisa diputar. Kalau belum ditautkan, Lavalink mencetak
+    # kode aktivasi di log saat start — refreshToken diisi setelah akun
+    # ditautkan, lalu restart Lavalink.
+    oauth:
+      enabled: true
+      # Refresh token akun YouTube (burner) yang sudah ditautkan via
+      # google.com/device. Disimpan sebagai env YOUTUBE_REFRESH_TOKEN di
+      # Railway (bukan di file ini — repo ini publik). Kalau env kosong,
+      # Lavalink mencetak kode aktivasi baru di log saat start.
+      refreshToken: ${YOUTUBE_REFRESH_TOKEN:}
+    # Remote cipher server (yt-cipher) untuk membaca kode player YouTube
+    # terbaru — plugin tidak bisa sendiri memecahkan "sig function" yang
+    # baru. Pakai instance publik https://cipher.kikkia.dev/ (tanpa password,
+    # limit 10 req/detik — cukup untuk satu bot). Kalau instance publik
+    # tidak stabil, ganti dengan self-host (lihat README yt-cipher).
+    remoteCipher:
+      url: "https://cipher.kikkia.dev/"
+      userAgent: "ashuna-music"
+
+lavalink:
+  plugins:
+    # Build snapshot terbaru (commit e41dd95, 13 Nov 2026) — lebih baru dari
+    # rilis 1.18.2 (27 Jul 2026) dan berisi perbaikan yang menyebabkan
+    # "All clients failed" di 1.18.1: cipher connection starvation,
+    # klien TV (User-Agent PS4), dan visitor data refresh.
+    - dependency: "dev.lavalink.youtube:youtube-plugin:e41dd95f8bd134b51e75080fb28cc805fecb431a"
+      repository: "https://maven.lavalink.dev/snapshots"
+      snapshot: true
+  server:
+    password: ${LAVALINK_PASSWORD:ashuna-lavalink-pass}
+    sources:
+      youtube: false # ditangani plugin youtube di atas
+      soundcloud: true
+      bandcamp: true
+      twitch: true
+      vimeo: true
+      http: true # untuk /testsuara (beep dari URL) & link audio langsung
+      local: false
+    filters:
+      volume: true
+      equalizer: true
+    bufferDurationMs: 400
+    youtubePlaylistLoadLimit: 6
+    playerUpdateInterval: 5
+    youtubeSearchEnabled: true
+    soundcloudSearchEnabled: true
