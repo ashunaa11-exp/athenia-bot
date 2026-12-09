@@ -14,6 +14,7 @@
 #   /pause  - jeda    /resume - lanjutkan
 #   /queue  - lihat antrean lagu
 #   /nowplaying - info lagu yang sedang diputar
+#   /leaderboard - leaderboard global: total jam memutar musik
 #   /lirik [judul] - lihat lirik lagu yang sedang diputar / cari lirik (LRCLIB)
 #   /volume <0-100> - atur volume (berlaku langsung, juga saat lagu jalan)
 #   /8d /slowed /bassboost - efek audio (toggle)   /efek - lihat efek aktif
@@ -460,6 +461,78 @@ def cari_playlist(guild_id: int, nama: str):
 
 
 playlist_data = muat_playlist()
+
+
+# ---------- Leaderboard musik global (total jam diputar) ----------
+# Format: {"<user_id>": {"nama": "<nama tampilan>", "detik": <total detik>}}
+# Dihitung dari WAKTU NYATA lagu diputar (bukan jumlah /play): dicatat saat
+# lagu mulai (on_wavelink_track_start) dan dikreditkan saat lagu selesai,
+# dilewati, atau berhenti (on_wavelink_track_end + exception/stuck).
+# Lagu yang gagal dimuat tidak dihitung; TTS /ngomong tidak dihitung;
+# jeda (pause) ikut terhitung karena dihitung dari jam dinding.
+# GLOBAL: semua server digabung — satu user, satu total, di mana pun dia
+# memutar. CATATAN: seperti playlists.json, file ini hilang saat redeploy
+# kecuali disimpan di volume persisten (atur LEADERBOARD_FILE ke path di
+# volume itu, mis. /data/leaderboard.json).
+LEADERBOARD_FILE = os.getenv("LEADERBOARD_FILE", "leaderboard.json")
+
+leaderboard_data: dict = {}
+# Lagu yang sedang diputar per server: {guild_id: {"user_id", "nama", "mulai"}}
+_lb_sedang_diputar: dict = {}
+
+
+def muat_leaderboard() -> dict:
+    try:
+        with open(LEADERBOARD_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print(f"[leaderboard] gagal muat {LEADERBOARD_FILE}: {e}")
+        return {}
+
+
+def simpan_leaderboard() -> None:
+    try:
+        with open(LEADERBOARD_FILE, "w", encoding="utf-8") as f:
+            json.dump(leaderboard_data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[leaderboard] gagal simpan {LEADERBOARD_FILE}: {e}")
+
+
+def _lb_mulai(guild_id: int, track) -> None:
+    """Catat awal pemutaran satu lagu (dipanggil dari track_start)."""
+    info = info_track(track)
+    user_id = info.get("requester_id") or 0
+    if not user_id:
+        return
+    _lb_sedang_diputar[guild_id] = {
+        "user_id": int(user_id),
+        "nama": info.get("requester_name") or str(user_id),
+        "mulai": time.time(),
+    }
+
+
+def _lb_selesai(guild_id: int) -> None:
+    """Kreditkan waktu putar lagu yang sedang berjalan ke leaderboard."""
+    jalan = _lb_sedang_diputar.pop(guild_id, None)
+    if not jalan:
+        return
+    detik = int(time.time() - jalan["mulai"])
+    if detik <= 0:
+        return
+    kunci = str(jalan["user_id"])
+    entri = leaderboard_data.get(kunci)
+    if not isinstance(entri, dict):
+        entri = {"nama": jalan["nama"], "detik": 0}
+        leaderboard_data[kunci] = entri
+    entri["nama"] = jalan["nama"]
+    entri["detik"] = int(entri.get("detik") or 0) + detik
+    simpan_leaderboard()
+
+
+leaderboard_data = muat_leaderboard()
 
 
 # ---------- Channel AI (auto-balas di satu channel per server) ----------
@@ -1426,6 +1499,8 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
         return
     # Lagu beneran mulai — bot tidak lagi "join khusus TTS".
     state.tts_saja = False
+    # Leaderboard global: catat awal pemutaran lagu ini.
+    _lb_mulai(player.guild.id, payload.track)
     # Riwayat untuk tombol Previous: simpan lagu sebelumnya (maks. 50).
     # Lagu yang sama yang diputar ulang (mode loop) tidak dicatat dua kali.
     if state.lagu_saat_ini is not None and state.lagu_saat_ini is not payload.track:
@@ -1485,6 +1560,10 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
                     )
                 except Exception:
                     pass
+    # Leaderboard global: kreditkan waktu putar lagu yang baru berakhir.
+    # loadFailed tidak dihitung (lagu tidak sempat diputar).
+    if payload.reason != "loadFailed" and payload.player and payload.player.guild:
+        _lb_selesai(payload.player.guild.id)
     # Lagu terakhir habis dan antrean kosong: hapus status voice channel.
     # Kalau masih ada lagu berikutnya, statusnya akan ditimpa oleh
     # on_wavelink_track_start lagu itu.
@@ -1609,11 +1688,15 @@ async def _autoplay_lanjut(
 @bot.event
 async def on_wavelink_track_exception(payload: wavelink.TrackExceptionEventPayload):
     print(f"[lavalink] track exception: {payload.exception} (track: {payload.track.title})")
+    if payload.player and payload.player.guild:
+        _lb_selesai(payload.player.guild.id)
 
 
 @bot.event
 async def on_wavelink_track_stuck(payload: wavelink.TrackStuckEventPayload):
     print(f"[lavalink] track stuck: {payload.track.title} (threshold: {payload.threshold}ms)")
+    if payload.player and payload.player.guild:
+        _lb_selesai(payload.player.guild.id)
 
 
 async def _peringatkan_channel_teks(interaction: discord.Interaction) -> None:
@@ -2339,6 +2422,44 @@ async def nowplaying(interaction: discord.Interaction):
         await interaction.response.send_message("Tidak ada lagu yang sedang diputar~", ephemeral=True)
 
 
+@bot.tree.command(name="leaderboard", description="Leaderboard global: siapa yang paling lama memutar musik")
+async def leaderboard(interaction: discord.Interaction):
+    """Top 10 pemutar musik terlama (total jam) di semua server."""
+    urutan = sorted(
+        ((str(k), v) for k, v in leaderboard_data.items()
+         if isinstance(v, dict) and int(v.get("detik") or 0) > 0),
+        key=lambda kv: int(kv[1].get("detik") or 0),
+        reverse=True,
+    )
+    baris = []
+    medal = ["🥇", "🥈", "🥉"]
+    for i, (user_id, entri) in enumerate(urutan[:10], start=1):
+        ikon = medal[i - 1] if i <= 3 else f"**{i}.**"
+        nama = entri.get("nama") or user_id
+        baris.append(f"{ikon} {nama} — **{format_durasi_total(int(entri.get('detik') or 0))}**")
+    if not baris:
+        baris.append("Belum ada yang memutar musik — jadilah yang pertama~")
+    peringkat_saya = None
+    for i, (user_id, _) in enumerate(urutan, start=1):
+        if user_id == str(interaction.user.id):
+            peringkat_saya = i
+            break
+    if peringkat_saya and peringkat_saya > 10:
+        entri = leaderboard_data[str(interaction.user.id)]
+        baris.append(
+            f"\nKamu peringkat **#{peringkat_saya}** — "
+            f"{format_durasi_total(int(entri.get('detik') or 0))}"
+        )
+    total = sum(int(v.get("detik") or 0) for v in leaderboard_data.values() if isinstance(v, dict))
+    embed = discord.Embed(
+        title="🏆 Leaderboard Musik Global",
+        description="\n".join(baris),
+        color=discord.Color.from_rgb(255, 255, 255),
+    )
+    embed.set_footer(text=f"Total {format_durasi_total(total)} diputar oleh {len(urutan)} orang")
+    await interaction.response.send_message(embed=embed)
+
+
 # ---------- Lirik (LRCLIB) ----------
 # Lirik diambil dari LRCLIB (lrclib.net) — API gratis, tanpa API key.
 # /api/get?artist_name=...&track_name=... (cocok persis; 404 kalau tidak
@@ -2602,6 +2723,7 @@ def embed_bantuan() -> discord.Embed:
             "⏸️ `/pause` • ▶️ `/resume` — Jeda / lanjutkan\n"
             "📜 `/queue` — Lihat antrean\n"
             "🎵 `/nowplaying` — Info lagu yang sedang diputar\n"
+            "🏆 `/leaderboard` — Leaderboard global: siapa yang paling lama memutar musik\n"
             "🔊 `/volume <0-100>` — Atur volume\n"
             "🎧 `/8d` • `/slowed` • `/bassboost` — Nyalakan/matikan efek audio\n"
             "🎧 `/efek` — Lihat efek audio yang sedang aktif\n"

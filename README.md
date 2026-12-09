@@ -42,6 +42,7 @@ menolak kalau pemilik app tidak berlangganan Premium, jadi jangan andalkan.
 | `/pause` • `/resume` | Jeda / lanjutkan |
 | `/queue` | Lihat antrean lagu |
 | `/nowplaying` | Info lagu yang sedang diputar |
+| `/leaderboard` | Leaderboard global: siapa yang paling lama memutar musik (total jam) |
 | `/volume <0-100>` | Atur volume (berlaku langsung, juga saat lagu jalan) |
 | `/8d` | Nyalakan/matikan efek audio 8D (suara berputar mengelilingi) |
 | `/slowed` | Nyalakan/matikan efek slowed (tempo sedikit lebih lambat) |
