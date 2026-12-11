@@ -6,6 +6,8 @@
 #   dan mengirimkannya ke voice channel. Bot hanya mengirim perintah putar /
 #   skip / pause dan mengelola antrean — jadi jalur audionya sama dengan
 #   bot musik besar seperti Jockie Music.
+#   Bot restart sendiri tiap hari jam 04:00 WIB (anti voice-timeout basi),
+#   dan jaga_node reconnect otomatis kalau node Lavalink putus / tidak CONNECTED.
 #
 # Command:
 #   /play <link spotify / link youtube / judul lagu> - putar / tambah ke antrean
@@ -73,6 +75,8 @@ import urllib.parse
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -1427,10 +1431,19 @@ bot.setup_hook = setup_hook
 
 
 async def hubungkan_node() -> bool:
-    """Hubungkan bot ke server Lavalink (sekali saja; wavelink akan
-    mencoba ulang sendiri kalau node sempat putus)."""
-    if wavelink.Pool.nodes:
+    """Hubungkan bot ke server Lavalink. Kalau node sudah ada dan CONNECTED,
+    tidak perlu apa-apa. Kalau node ada tapi TIDAK terhubung (mis. Lavalink
+    di-restart), node basi itu dibuang dulu (close+eject) lalu hubungkan
+    ulang — wavelink 3.5.2 TIDAK reconnect otomatis, jadi ini harus
+    dilakukan manual, kalau tidak bot diam saja tanpa Lavalink."""
+    nodes = wavelink.Pool.nodes
+    if any(n.status is wavelink.NodeStatus.CONNECTED for n in nodes.values()):
         return True
+    for node in list(nodes.values()):
+        try:
+            await node.close(eject=True)
+        except Exception as e:
+            print(f"[lavalink] gagal menutup node basi: {e}")
     try:
         node = wavelink.Node(
             uri=f"{LAVALINK_SCHEME}://{LAVALINK_HOST}:{LAVALINK_PORT}",
@@ -1449,8 +1462,40 @@ async def hubungkan_node() -> bool:
 
 @tasks.loop(seconds=30)
 async def jaga_node():
-    if not wavelink.Pool.nodes:
+    # Reconnect juga kalau node ADA tapi statusnya bukan CONNECTED
+    # (mis. Lavalink di-restart) — bukan hanya kalau Pool.nodes kosong.
+    if not any(n.status is wavelink.NodeStatus.CONNECTED for n in wavelink.Pool.nodes.values()):
         await hubungkan_node()
+
+
+def _ada_yang_memutar() -> bool:
+    """True kalau ada guild yang sedang memutar lagu saat ini."""
+    for node in wavelink.Pool.nodes.values():
+        for player in node.players.values():
+            if getattr(player, "current", None) is not None:
+                return True
+    return False
+
+
+_restart_harian_terakhir = None
+
+
+@tasks.loop(minutes=1)
+async def restart_harian():
+    """Restart bot tiap hari jam 04:00 WIB (Railway me-restart container
+    otomatis setelah proses keluar). Voice timeout kambuh tiap 2-3 hari
+    kalau bot jalan terus tanpa restart; jam 04:00 dipilih karena sepi.
+    Kalau ada yang sedang memutar lagu, restart ditunda sampai tidak ada
+    yang memutar, paling lambat jam 04:30."""
+    global _restart_harian_terakhir
+    now = datetime.now(ZoneInfo("Asia/Jakarta"))
+    if _restart_harian_terakhir == now.date():
+        return
+    if now.hour == 4 and ((now.minute < 30 and not _ada_yang_memutar()) or now.minute == 30):
+        _restart_harian_terakhir = now.date()
+        print("[restart-harian] restart terjadwal 04:00 WIB — keluar, Railway akan me-restart container.")
+        await asyncio.sleep(1)
+        os._exit(0)
 
 
 @bot.event
@@ -1462,6 +1507,8 @@ async def on_ready():
     await hubungkan_node()
     if not jaga_node.is_running():
         jaga_node.start()
+    if not restart_harian.is_running():
+        restart_harian.start()
 
 
 @bot.event
@@ -1490,9 +1537,15 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
     kirim embed 'Sedang Diputar' ke channel teks."""
     player = payload.player
     if not player or not player.guild:
+        print("[track] start diabaikan: player/guild tidak ada")
         return
     info = info_track(payload.track)
     state = get_state(player.guild.id)
+    print(
+        f"[track] start guild={player.guild.id} judul={info['judul']} "
+        f"channel_teks={getattr(state.channel_teks, 'id', None)} "
+        f"channel_ok={getattr(state.channel_teks_ok, 'id', None)}"
+    )
     if info["is_tts"]:
         # Potongan TTS /ngomong: tidak ada embed, riwayat, atau status voice.
         state.tts_dimainkan = True
@@ -1507,31 +1560,39 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
         state.riwayat.append(state.lagu_saat_ini)
         state.riwayat = state.riwayat[-50:]
     state.lagu_saat_ini = payload.track
-    if state.channel_teks:
+    # Channel tujuan: channel /play terakhir; kalau tidak ada (mis. lagu
+    # lanjut dari antrean tanpa /play baru), pakai channel terakhir yang
+    # berhasil dikirimi embed. Kalau dua-duanya tidak ada, catat di log
+    # supaya kelihatan — sebelumnya kasus ini diam saja tanpa jejak.
+    ch_tujuan = state.channel_teks or state.channel_teks_ok
+    if ch_tujuan is None:
+        print(f"[nowplaying] tidak ada channel tujuan guild={player.guild.id} — embed dilewati")
+    else:
         try:
             # Ambil ulang channel dari Discord — objek channel yang disimpan
             # bisa basi (channel dihapus / izin berubah) sehingga kirim gagal
             # 404 Unknown Channel sementara lagu tetap jalan.
-            ch = state.channel_teks
+            ch = ch_tujuan
             try:
                 ch = await bot.fetch_channel(ch.id)
             except Exception:
-                ch = state.channel_teks
+                ch = ch_tujuan
             await ch.send(
                 embed=embed_sekarang(payload.track, player, player.guild.id),
                 view=buat_panel_musik(player.guild.id, player),
             )
             state.channel_teks_ok = ch
+            print(f"[nowplaying] embed dikirim guild={player.guild.id} channel={ch.id}")
         except Exception as e:
             print(
                 f"[nowplaying] gagal kirim embed guild={player.guild.id} "
-                f"channel={getattr(state.channel_teks, 'id', None)}: {e}"
+                f"channel={getattr(ch_tujuan, 'id', None)}: {e}"
             )
             # Fallback: kirim ke channel terakhir yang berhasil, supaya kartu
             # tetap muncul di suatu tempat daripada tidak sama sekali.
             if (
                 state.channel_teks_ok is not None
-                and state.channel_teks_ok.id != getattr(state.channel_teks, "id", None)
+                and state.channel_teks_ok.id != getattr(ch_tujuan, "id", None)
             ):
                 try:
                     await state.channel_teks_ok.send(
@@ -1547,6 +1608,10 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
 
 @bot.event
 async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
+    print(
+        f"[track] end guild={getattr(payload.player.guild, 'id', None) if payload.player else None} "
+        f"reason={payload.reason} judul={getattr(payload.track, 'title', None)}"
+    )
     if payload.reason == "loadFailed":
         print(f"[lavalink] track gagal dimuat, dilewati: {payload.track.title}")
         player = payload.player

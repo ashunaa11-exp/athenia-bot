@@ -266,3 +266,4 @@ supaya kode terbaru yang jalan.
 - Playlist Spotify / YouTube dibatasi 100 lagu per sekali `/play`.
 - Kalau audio sebuah lagu tidak ketemu, lagu itu dilewati otomatis.
 - Bot tetap di voice channel walau antrean habis (tidak keluar sendiri).
+- Bot restart sendiri tiap hari jam 04:00 WIB (anti voice-timeout basi) dan reconnect otomatis kalau node Lavalink putus; Lavalink di-restart harian jam 04:05 WIB lewat jadwal terpisah.
