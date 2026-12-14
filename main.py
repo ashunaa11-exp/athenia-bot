@@ -1430,14 +1430,27 @@ async def setup_hook():
 bot.setup_hook = setup_hook
 
 
+def _node_sehat(node) -> bool:
+    """Node dianggap sehat hanya kalau statusnya CONNECTED *dan* websocket
+    di bawahnya benar-benar masih tersambung. Status saja tidak cukup:
+    setelah Lavalink restart, node bisa tetap tercatat CONNECTED sementara
+    soketnya sudah mati (terbukti 11 Des & 12 Des 04:07 — bot tidak pernah
+    reconnect sendiri meski jaga_node jalan, karena cek lama hanya melihat
+    status enum)."""
+    if node.status is not wavelink.NodeStatus.CONNECTED:
+        return False
+    ws = getattr(node, "_websocket", None)
+    return ws is not None and ws.is_connected()
+
+
 async def hubungkan_node() -> bool:
-    """Hubungkan bot ke server Lavalink. Kalau node sudah ada dan CONNECTED,
-    tidak perlu apa-apa. Kalau node ada tapi TIDAK terhubung (mis. Lavalink
+    """Hubungkan bot ke server Lavalink. Kalau node sudah ada dan sehat,
+    tidak perlu apa-apa. Kalau node ada tapi TIDAK sehat (mis. Lavalink
     di-restart), node basi itu dibuang dulu (close+eject) lalu hubungkan
     ulang — wavelink 3.5.2 TIDAK reconnect otomatis, jadi ini harus
     dilakukan manual, kalau tidak bot diam saja tanpa Lavalink."""
     nodes = wavelink.Pool.nodes
-    if any(n.status is wavelink.NodeStatus.CONNECTED for n in nodes.values()):
+    if any(_node_sehat(n) for n in nodes.values()):
         return True
     for node in list(nodes.values()):
         try:
@@ -1460,12 +1473,37 @@ async def hubungkan_node() -> bool:
         return False
 
 
+_node_tidak_sehat_sejak = None
+
+
 @tasks.loop(seconds=30)
 async def jaga_node():
-    # Reconnect juga kalau node ADA tapi statusnya bukan CONNECTED
-    # (mis. Lavalink di-restart) — bukan hanya kalau Pool.nodes kosong.
-    if not any(n.status is wavelink.NodeStatus.CONNECTED for n in wavelink.Pool.nodes.values()):
+    """Periksa node Lavalink setiap 30 detik. Kalau tidak ada node yang
+    sehat, beri wavelink 60 detik untuk reconnect sendiri dulu; kalau
+    masih tidak sehat, buang node basi dan hubungkan ulang. Loop ini
+    tidak boleh mati karena satu percobaan gagal — semua error ditangkap
+    supaya pengecekan berikutnya tetap jalan."""
+    global _node_tidak_sehat_sejak
+    try:
+        if any(_node_sehat(n) for n in wavelink.Pool.nodes.values()):
+            _node_tidak_sehat_sejak = None
+            return
+        sekarang = datetime.now(tz=ZoneInfo("Asia/Jakarta"))
+        if _node_tidak_sehat_sejak is None:
+            _node_tidak_sehat_sejak = sekarang
+            print(
+                "[jaga-node] tidak ada node sehat "
+                f"(status: {[n.status.name for n in wavelink.Pool.nodes.values()]}) — "
+                "tunggu 60 detik, beri wavelink kesempatan reconnect sendiri"
+            )
+            return
+        if (sekarang - _node_tidak_sehat_sejak).total_seconds() < 60:
+            return
+        print("[jaga-node] node tidak sehat >60 detik — hubungkan ulang")
+        _node_tidak_sehat_sejak = None
         await hubungkan_node()
+    except Exception as e:
+        print(f"[jaga-node] error (loop tetap jalan): {e}")
 
 
 def _ada_yang_memutar() -> bool:
@@ -1478,6 +1516,7 @@ def _ada_yang_memutar() -> bool:
 
 
 _restart_harian_terakhir = None
+_waktu_start_proses = datetime.now(ZoneInfo("Asia/Jakarta"))
 
 
 @tasks.loop(minutes=1)
@@ -1486,16 +1525,27 @@ async def restart_harian():
     otomatis setelah proses keluar). Voice timeout kambuh tiap 2-3 hari
     kalau bot jalan terus tanpa restart; jam 04:00 dipilih karena sepi.
     Kalau ada yang sedang memutar lagu, restart ditunda sampai tidak ada
-    yang memutar, paling lambat jam 04:30."""
+    yang memutar, paling lambat jam 04:30.
+
+    Dua pengaman dari kejadian 15 Des 2026 (bot offline berjam-jam):
+    (1) keluar dengan kode 1, bukan 0 — Restart Policy Railway
+    "On Failure" tidak me-restart container yang keluar dengan kode 0;
+    (2) hanya restart kalau proses ini sudah jalan sejak sebelum jam
+    03:55 — tanpa ini, container yang baru dinyalakan Railway pada
+    jendela 04:00-04:29 langsung keluar lagi berulang-ulang karena
+    catatan restart terakhir hanya di memori dan ikut ter-reset."""
     global _restart_harian_terakhir
     now = datetime.now(ZoneInfo("Asia/Jakarta"))
     if _restart_harian_terakhir == now.date():
         return
+    batas_start = now.replace(hour=3, minute=55, second=0, microsecond=0)
+    if _waktu_start_proses >= batas_start:
+        return
     if now.hour == 4 and ((now.minute < 30 and not _ada_yang_memutar()) or now.minute == 30):
         _restart_harian_terakhir = now.date()
-        print("[restart-harian] restart terjadwal 04:00 WIB — keluar, Railway akan me-restart container.")
+        print("[restart-harian] restart terjadwal 04:00 WIB — keluar dengan kode 1, Railway akan me-restart container.")
         await asyncio.sleep(1)
-        os._exit(0)
+        os._exit(1)
 
 
 @bot.event
