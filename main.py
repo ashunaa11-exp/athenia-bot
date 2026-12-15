@@ -28,9 +28,10 @@
 #   Stop merah. Lebar tombol mengikuti isi label (Discord mengatur lebar
 #   tombol dari isi label; tidak ada cara mengatur lebar piksel langsung).
 #   /leave  - bot keluar dari voice channel
-#   /nonton <link> - nonton bareng di voice: YouTube via Activity YouTube
-#             Together; platform publik lain / link video langsung hanya
-#             metadata + tombol buka link; layanan DRM ditolak
+#   /nonton <link> - nonton bareng di voice via Activity ATHENIA sendiri
+#             (panel pemutar + sinkronisasi host, server web aiohttp di
+#             proses yang sama, port env PORT default 8080); layanan DRM
+#             ditolak
 #   /music  - bantuan
 #   /help   - bantuan (sama seperti /music)
 #   /musiccard <nama> <lagu> [artis] [untuk] [spotify] [playlist] - buat
@@ -2850,7 +2851,7 @@ def embed_bantuan() -> discord.Embed:
             "🎵 `/lirik [judul]` — Lihat lirik lagu yang sedang diputar / cari lirik\n"
             "🎛️ Panel *Sedang Diputar* punya tombol teks: baris atas Previous, Pause, Skip, Stop; baris bawah Shuffle, Repeat, Queue — biru saat idle, hijau saat aktif. Tombol panel hanya bisa dipakai yang request lagu yang sedang diputar\n"
             "👋 `/leave` — Keluar dari voice\n"
-            "📺 `/nonton <link>` — Nonton bareng di voice channel: link YouTube dibuka sebagai Activity YouTube Together; link TikTok/Reels/Twitch/platform publik lain & link video langsung (.mp4/.m3u8/dll) ditampilkan infonya + tombol buka link (layanan DRM tidak didukung)\n"
+            "📺 `/nonton <link>` — Nonton bareng di voice channel lewat panel Activity ATHENIA: YouTube/Twitch/Vimeo/Dailymotion & link video langsung (.mp4/.m3u8/dll) diputar di panel dan tersinkron dari host; TikTok/Reels/platform lain dibuka lewat tombol link (layanan DRM tidak didukung)\n"
             "🎶 `/playlist buat <nama>` — Buat playlist dengan nama sendiri\n"
             "🎶 `/playlist tambah <nama> <judul/link>` — Tambah lagu ke playlist\n"
             "🎶 `/playlist putar <nama>` — Putar semua lagu di playlist\n"
@@ -2887,14 +2888,434 @@ async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed_bantuan())
 
 
-# ---------- /nonton — nonton bareng di voice (Discord Activity) ----------
-# Activity resmi Discord untuk nonton bareng hanya YouTube Together, jadi
-# hanya link YouTube yang bisa dibuka sebagai Activity di voice channel.
-# Link platform publik lain / stream langsung tidak bisa diputar di dalam
-# Discord: bot menampilkan metadata + tombol buka link, jujur apa adanya.
-# Layanan berlangganan ber-DRM ditolak.
+# ---------- Activity Nonton ATHENIA (Embedded App) ----------
+# Panel nonton bareng buatan sendiri: halaman web + websocket sinkronisasi
+# yang dilayani proses bot yang sama (aiohttp). Di Discord, Activity dibuka
+# lewat invite target_application_id = ID aplikasi ATHENIA sendiri; URL
+# mapping di Developer Portal mengarah ke domain publik layanan bot ini:
+#   /          -> domain publik bot (halaman ini + /ws + /health)
+#   /.proxy/cdn     -> cdn.jsdelivr.net (SDK Discord + hls.js)
+#   /.proxy/youtube -> www.youtube-nocookie.com (embed YouTube)
+# Invite Activity tidak bisa membawa link, jadi link ditempel lagi di panel.
 
-YOUTUBE_TOGETHER_APP_ID = 880218394199220334
+ATHENIA_APP_ID = 1577162011429834864
+ACTIVITY_PORT = int(os.getenv("PORT", "8080"))
+
+# Kamar sinkronisasi per instance_id Activity:
+# {instance: {"url", "playing", "position", "updated_at", "host",
+#             "members": {conn_id: {"ws", "name"}}}}
+_kamar_nonton: dict[str, dict] = {}
+
+
+def _state_kamar(kamar: dict, conn_id: str) -> dict:
+    posisi = kamar["position"]
+    if kamar["playing"] and kamar["url"]:
+        posisi += max(0.0, time.time() - kamar["updated_at"])
+    return {
+        "type": "state",
+        "url": kamar["url"],
+        "playing": kamar["playing"],
+        "position": posisi,
+        "updated_at": time.time(),
+        "host": kamar["host"],
+        "you": conn_id,
+        "members": [m["name"] for m in kamar["members"].values()],
+    }
+
+
+async def _broadcast_kamar(kamar: dict):
+    for conn_id, anggota in list(kamar["members"].items()):
+        try:
+            await anggota["ws"].send_json(_state_kamar(kamar, conn_id))
+        except Exception:
+            pass
+
+
+async def _ws_nonton(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(heartbeat=30)
+    await ws.prepare(request)
+    conn_id = uuid.uuid4().hex[:12]
+    instance = None
+    try:
+        async for pesan in ws:
+            if pesan.type != aiohttp.WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(pesan.data)
+            except Exception:
+                continue
+            jenis = data.get("type")
+            if jenis == "join":
+                instance = str(data.get("instance") or "tes")[:128]
+                nama = str(data.get("name") or "Penonton")[:50]
+                kamar = _kamar_nonton.setdefault(instance, {
+                    "url": "", "playing": False, "position": 0.0,
+                    "updated_at": time.time(), "host": conn_id,
+                    "members": {},
+                })
+                kamar["members"][conn_id] = {"ws": ws, "name": nama}
+                if kamar["host"] not in kamar["members"]:
+                    kamar["host"] = conn_id
+                await ws.send_json(_state_kamar(kamar, conn_id))
+                await _broadcast_kamar(kamar)
+                continue
+            if instance is None or instance not in _kamar_nonton:
+                continue
+            kamar = _kamar_nonton[instance]
+            if kamar["host"] != conn_id:
+                continue  # hanya host yang kontrolnya disiarkan
+            if jenis == "set_url":
+                kamar["url"] = str(data.get("url") or "")[:2000]
+                kamar["playing"] = True
+                kamar["position"] = 0.0
+                kamar["updated_at"] = time.time()
+            elif jenis in ("play", "pause", "seek"):
+                try:
+                    kamar["position"] = max(0.0, float(data.get("position") or 0))
+                except Exception:
+                    kamar["position"] = 0.0
+                kamar["updated_at"] = time.time()
+                if jenis == "play":
+                    kamar["playing"] = True
+                elif jenis == "pause":
+                    kamar["playing"] = False
+            else:
+                continue
+            await _broadcast_kamar(kamar)
+    except Exception as e:
+        print(f"[nonton] websocket error: {type(e).__name__}: {e}")
+    finally:
+        if instance and instance in _kamar_nonton:
+            kamar = _kamar_nonton[instance]
+            kamar["members"].pop(conn_id, None)
+            if not kamar["members"]:
+                del _kamar_nonton[instance]
+            else:
+                if kamar["host"] == conn_id:
+                    kamar["host"] = next(iter(kamar["members"]))
+                await _broadcast_kamar(kamar)
+    return ws
+
+
+async def _halaman_activity(request: web.Request) -> web.Response:
+    return web.Response(text=HALAMAN_NONTON_HTML, content_type="text/html")
+
+
+async def _health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+def _tambah_route_activity(app: web.Application):
+    app.router.add_get("/", _halaman_activity)
+    app.router.add_get("/health", _health)
+    app.router.add_get("/ws", _ws_nonton)
+
+
+HALAMAN_NONTON_HTML = r"""<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATHENIA Nonton</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0b0b10; color: #f2f2f5; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; min-height: 100vh; padding: 16px; }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  h1 { font-size: 22px; letter-spacing: .04em; }
+  h1 span { color: #f5c86b; }
+  #status { font-size: 13px; color: #b9b9c7; background: #17171f; border: 1px solid #262633; padding: 4px 10px; border-radius: 999px; }
+  .bar { display: flex; gap: 8px; margin-bottom: 12px; }
+  input[type=url] { flex: 1; min-width: 0; background: #17171f; border: 1px solid #2c2c3a; color: #f2f2f5; border-radius: 10px; padding: 12px 14px; font-size: 15px; outline: none; }
+  input[type=url]:focus { border-color: #f5c86b; }
+  input[type=url]:disabled { opacity: .5; }
+  button { background: #f5c86b; color: #171205; border: 0; border-radius: 10px; padding: 12px 20px; font-size: 15px; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.ghost { background: #22222e; color: #f2f2f5; }
+  #layar { position: relative; aspect-ratio: 16/9; background: #000; border-radius: 14px; overflow: hidden; border: 1px solid #262633; display: flex; align-items: center; justify-content: center; }
+  #layar video, #layar iframe { width: 100%; height: 100%; border: 0; display: block; }
+  #pesan { padding: 28px; text-align: center; color: #b9b9c7; line-height: 1.6; max-width: 560px; }
+  #pesan a { color: #f5c86b; }
+  .kontrol { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  .kontrol input[type=range] { flex: 1; accent-color: #f5c86b; }
+  #waktu { font-size: 13px; color: #b9b9c7; min-width: 96px; text-align: right; font-variant-numeric: tabular-nums; }
+  #catatan { margin-top: 10px; font-size: 13px; color: #8f8fa3; line-height: 1.55; }
+  #penonton { margin-top: 14px; font-size: 13px; color: #b9b9c7; }
+  #penonton b { color: #f2f2f5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>ATHENIA <span>Nonton</span></h1>
+    <div id="status">Menghubungkan…</div>
+  </header>
+  <div class="bar">
+    <input type="url" id="link" placeholder="Tempel link video di sini (mp4, m3u8, YouTube, Twitch, …)">
+    <button id="putar">Putar</button>
+  </div>
+  <div id="layar"><div id="pesan">Tempel link lalu tekan Putar. Semua yang gabung di voice ini nonton dari panel yang sama.</div></div>
+  <div class="kontrol" id="kontrol" hidden>
+    <button id="playpause" class="ghost">Jeda</button>
+    <input type="range" id="seek" min="0" max="1000" value="0">
+    <div id="waktu">0:00 / 0:00</div>
+  </div>
+  <div id="catatan"></div>
+  <div id="penonton"></div>
+</div>
+<script type="module">
+const CLIENT_ID = "1577162011429834864";
+const diDiscord = location.hostname.endsWith("discordsays.com");
+const proxy = diDiscord ? "/.proxy" : "";
+const params = new URLSearchParams(location.search);
+let instance = params.get("instance") || "tes";
+let namaSaya = params.get("name") || "Penonton";
+let sayaHost = false;
+let urlSekarang = "";
+let ws = null;
+let menerapkanRemote = false;
+let hls = null;
+
+const el = (id) => document.getElementById(id);
+const layar = el("layar"), statusEl = el("status"), catatan = el("catatan");
+
+const HOST_DRM = ["netflix.com","disneyplus.com","primevideo.com","vidio.com","crunchyroll.com","max.com","hbomax.com","hulu.com","tv.apple.com","paramountplus.com","peacocktv.com"];
+const PLATFORM_LAIN = ["tiktok.com","instagram.com","twitter.com","x.com","facebook.com","fb.watch","kick.com","bilibili.com","b23.tv"];
+function hostCocok(host, daftar) { return daftar.some(d => host === d || host.endsWith("." + d)); }
+function esc(s) { return s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+function klasifikasi(url) {
+  let u;
+  try { u = new URL(url); } catch { return { jenis: "tidak" }; }
+  if (!/^https?:$/.test(u.protocol)) return { jenis: "tidak" };
+  const host = u.hostname.toLowerCase();
+  if (hostCocok(host, HOST_DRM)) return { jenis: "drm" };
+  const path = u.pathname.toLowerCase();
+  if (hostCocok(host, ["youtube.com", "youtu.be"])) {
+    let id = u.searchParams.get("v") || "";
+    if (!id) { const m = u.pathname.match(/\/(?:shorts|live|embed)\/([\w-]{6,})/) || u.pathname.match(/^\/([\w-]{6,})/); if (m) id = m[1]; }
+    return id ? { jenis: "youtube", id } : { jenis: "tidak" };
+  }
+  if (hostCocok(host, ["twitch.tv"])) {
+    const m = u.pathname.match(/^\/videos\/(\d+)/);
+    if (m) return { jenis: "twitch", video: m[1] };
+    const c = u.pathname.match(/^\/([\w]+)/);
+    return c ? { jenis: "twitch", channel: c[1] } : { jenis: "tidak" };
+  }
+  if (hostCocok(host, ["vimeo.com"])) {
+    const m = u.pathname.match(/(\d+)/);
+    return m ? { jenis: "vimeo", id: m[1] } : { jenis: "tidak" };
+  }
+  if (hostCocok(host, ["dailymotion.com", "dai.ly"])) {
+    const m = u.pathname.match(/\/video\/([\w]+)/) || u.pathname.match(/^\/([\w]+)/);
+    return m ? { jenis: "dailymotion", id: m[1] } : { jenis: "tidak" };
+  }
+  if (/\.(mp4|webm|mov|m3u8|mkv|mpd)$/.test(path)) return { jenis: "langsung", ext: path.split(".").pop() };
+  if (hostCocok(host, PLATFORM_LAIN)) return { jenis: "platform" };
+  return { jenis: "tidak" };
+}
+
+function tampilPesan(html) {
+  if (hls) { hls.destroy(); hls = null; }
+  layar.innerHTML = '<div id="pesan">' + html + "</div>";
+  el("kontrol").hidden = true;
+}
+
+async function muatHlsJs() {
+  if (window.Hls) return true;
+  const sumber = [proxy + "/cdn/npm/hls.js@1/dist/hls.min.js"];
+  if (diDiscord) sumber.push("/.proxy/cdn/npm/hls.js@1/dist/hls.min.js");
+  else sumber.push("https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js");
+  for (const src of sumber) {
+    try {
+      await new Promise((ok, gagal) => {
+        const s = document.createElement("script");
+        s.src = src; s.onload = ok; s.onerror = gagal;
+        document.head.appendChild(s);
+      });
+      if (window.Hls) return true;
+    } catch {}
+  }
+  return false;
+}
+
+async function putarLokal(url, posisi, playing) {
+  urlSekarang = url;
+  const k = klasifikasi(url);
+  catatan.textContent = "";
+  if (k.jenis === "drm") {
+    tampilPesan("Link itu dari layanan berlangganan ber-DRM, jadi tidak bisa diputar lewat bot ya~ Coba link YouTube, platform publik lain, atau link video langsung (.mp4/.m3u8/dll).");
+    return;
+  }
+  if (k.jenis === "tidak") {
+    tampilPesan("Link itu belum kudukung~ Yang bisa: YouTube, Twitch, Vimeo, Dailymotion, atau link video langsung berakhiran .mp4/.mkv/.webm/.mov/.m3u8/.mpd.");
+    return;
+  }
+  if (k.jenis === "platform") {
+    tampilPesan('Platform itu tidak mengizinkan videonya diputar di panel ini. <a href="' + esc(url) + '" target="_blank" rel="noopener">Buka link di tab baru</a> ya~');
+    return;
+  }
+  if (k.jenis === "youtube" || k.jenis === "twitch" || k.jenis === "vimeo" || k.jenis === "dailymotion") {
+    if (hls) { hls.destroy(); hls = null; }
+    let src;
+    if (k.jenis === "youtube") src = (diDiscord ? "/.proxy/youtube" : "https://www.youtube-nocookie.com") + "/embed/" + k.id + "?autoplay=1&rel=0";
+    else if (k.jenis === "twitch") src = (diDiscord ? "/.proxy/twitch" : "https://player.twitch.tv") + "/?parent=" + location.hostname + (k.video ? "&video=" + k.video : "&channel=" + k.channel) + "&autoplay=true";
+    else if (k.jenis === "vimeo") src = (diDiscord ? "/.proxy/vimeo" : "https://player.vimeo.com") + "/video/" + k.id + "?autoplay=1";
+    else src = (diDiscord ? "/.proxy/dailymotion" : "https://www.dailymotion.com") + "/embed/video/" + k.id + "?autoplay=1";
+    layar.innerHTML = "";
+    const f = document.createElement("iframe");
+    f.src = src;
+    f.allow = "autoplay; fullscreen; encrypted-media; picture-in-picture";
+    f.allowFullscreen = true;
+    layar.appendChild(f);
+    el("kontrol").hidden = true;
+    catatan.textContent = "Untuk embed seperti ini yang tersinkron hanya link-nya; play/pause di dalam pemutar tidak bisa dikontrol dari luar, jadi tiap penonton mengatur sendiri di panelnya.";
+    return;
+  }
+  // Video langsung
+  layar.innerHTML = "";
+  const v = document.createElement("video");
+  v.id = "video"; v.controls = false; v.playsInline = true; v.autoplay = true;
+  layar.appendChild(v);
+  el("kontrol").hidden = false;
+  pasangKontrol(v);
+  if (k.ext === "m3u8" && !v.canPlayType("application/vnd.apple.mpegurl")) {
+    if (await muatHlsJs() && window.Hls.isSupported()) {
+      hls = new window.Hls();
+      hls.loadSource(url); hls.attachMedia(v);
+    } else {
+      tampilPesan("Stream HLS (.m3u8) tidak bisa diputar di browser ini. Coba buka Activity dari aplikasi Discord desktop/HP lain ya~");
+      return;
+    }
+  } else {
+    if (k.ext === "mkv" || k.ext === "mpd") {
+      catatan.textContent = "Catatan: format ." + k.ext + " sering tidak didukung browser; kalau layar hitam, itu batas browser-nya, bukan link-nya.";
+    }
+    v.src = url;
+  }
+  v.addEventListener("loadedmetadata", () => {
+    if (posisi > 1) { menerapkanRemote = true; v.currentTime = posisi; setTimeout(() => menerapkanRemote = false, 300); }
+    if (playing) v.play().catch(() => {});
+  }, { once: true });
+  v.addEventListener("error", () => {
+    catatan.textContent = "Video gagal dimuat. Link langsung harus bisa diakses publik dan mengizinkan diputar dari situs lain (CORS); sebagian CDN memblokir itu.";
+  });
+}
+
+function fmt(d) {
+  if (!isFinite(d) || d < 0) d = 0;
+  const m = Math.floor(d / 60), s = Math.floor(d % 60);
+  return m + ":" + String(s).padStart(2, "0");
+}
+
+function pasangKontrol(v) {
+  const btn = el("playpause"), seek = el("seek"), waktu = el("waktu");
+  btn.textContent = "Jeda";
+  btn.onclick = () => { if (v.paused) v.play(); else v.pause(); };
+  seek.oninput = () => {
+    if (isFinite(v.duration) && v.duration > 0) v.currentTime = seek.value / 1000 * v.duration;
+  };
+  v.addEventListener("timeupdate", () => {
+    if (isFinite(v.duration) && v.duration > 0) seek.value = Math.round(v.currentTime / v.duration * 1000);
+    waktu.textContent = fmt(v.currentTime) + " / " + fmt(v.duration);
+  });
+  v.addEventListener("play", () => {
+    btn.textContent = "Jeda";
+    if (sayaHost && !menerapkanRemote) kirim({ type: "play", position: v.currentTime });
+  });
+  v.addEventListener("pause", () => {
+    btn.textContent = "Putar";
+    if (sayaHost && !menerapkanRemote) kirim({ type: "pause", position: v.currentTime });
+  });
+  v.addEventListener("seeked", () => {
+    if (sayaHost && !menerapkanRemote) kirim({ type: "seek", position: v.currentTime });
+  });
+}
+
+function kirim(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function terapkanState(st) {
+  sayaHost = st.host === st.you;
+  statusEl.textContent = sayaHost ? "Kamu host" : "Mengikuti host";
+  el("link").disabled = !sayaHost;
+  el("putar").disabled = !sayaHost;
+  el("link").placeholder = sayaHost
+    ? "Tempel link video di sini (mp4, m3u8, YouTube, Twitch, …)"
+    : "Host yang memilih video; kamu mengikuti";
+  const anggota = (st.members || []).filter(Boolean);
+  el("penonton").innerHTML = anggota.length
+    ? "<b>Penonton (" + anggota.length + "):</b> " + anggota.map(esc).join(", ")
+    : "";
+  if (!st.url) return;
+  const v = document.getElementById("video");
+  if (st.url !== urlSekarang) {
+    el("link").value = st.url;
+    putarLokal(st.url, st.position || 0, st.playing);
+    return;
+  }
+  if (v) {
+    menerapkanRemote = true;
+    if (Math.abs(v.currentTime - (st.position || 0)) > 2) v.currentTime = st.position || 0;
+    if (st.playing && v.paused) v.play().catch(() => {});
+    if (!st.playing && !v.paused) v.pause();
+    setTimeout(() => menerapkanRemote = false, 300);
+  }
+}
+
+function sambungWs() {
+  const kandidat = diDiscord
+    ? ["wss://" + location.host + "/.proxy/ws", "wss://" + location.host + "/ws"]
+    : [(location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws"];
+  let i = 0;
+  const coba = () => {
+    ws = new WebSocket(kandidat[i]);
+    ws.onopen = () => kirim({ type: "join", instance, name: namaSaya });
+    ws.onmessage = (ev) => {
+      try { const st = JSON.parse(ev.data); if (st.type === "state") terapkanState(st); } catch {}
+    };
+    ws.onclose = () => {
+      if (i < kandidat.length - 1) { i++; coba(); }
+      else { statusEl.textContent = "Koneksi sinkronisasi putus"; setTimeout(sambungWs, 3000); }
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  };
+  coba();
+}
+
+el("putar").onclick = () => {
+  const url = el("link").value.trim().replace(/^<|>$/g, "");
+  if (!url) return;
+  putarLokal(url, 0, true);
+  if (sayaHost) kirim({ type: "set_url", url });
+};
+el("link").addEventListener("keydown", (e) => { if (e.key === "Enter") el("putar").click(); });
+
+(async () => {
+  if (diDiscord) {
+    try {
+      const mod = await import("/.proxy/cdn/npm/@discord/embedded-app-sdk@2/+esm");
+      const sdk = new mod.DiscordSDK(CLIENT_ID);
+      await sdk.ready();
+      instance = sdk.instanceId || instance;
+    } catch (e) {
+      console.warn("SDK Discord gagal dimuat, lanjut mode biasa:", e);
+    }
+  }
+  sambungWs();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------- /nonton — nonton bareng di voice (Activity ATHENIA) ----------
+# Semua link yang didukung dibuka sebagai Activity buatan sendiri di voice
+# channel pengguna (panel pemutar + sinkronisasi host). Invite Activity
+# tidak bisa membawa link, jadi link ditempel lagi di panelnya.
+# Layanan berlangganan ber-DRM ditolak.
 
 _HOST_DRM = (
     "netflix.com", "disneyplus.com", "primevideo.com", "vidio.com",
@@ -2986,7 +3407,7 @@ async def metadata_video(url: str, pakai_cookies: bool = False) -> dict:
     return await asyncio.to_thread(_jalankan)
 
 
-@bot.tree.command(name="nonton", description="Nonton bareng di voice channel dari link video (YouTube Together)")
+@bot.tree.command(name="nonton", description="Nonton bareng di voice channel dari link video (Activity ATHENIA)")
 @app_commands.describe(link="Link YouTube / TikTok / platform publik lain / link video langsung (.mp4, .m3u8, ...)")
 async def nonton(interaction: discord.Interaction, link: str):
     # Cek voice DULU sebelum defer, pola yang sama seperti /play.
@@ -3035,43 +3456,34 @@ async def nonton(interaction: discord.Interaction, link: str):
     if thumbnail.startswith("http"):
         embed.set_thumbnail(url=thumbnail)
     view = discord.ui.View(timeout=None)
-    if jenis == "youtube":
-        # Activity YouTube Together di voice channel pengguna. Video
-        # dipilih/di-queue di dalam Activity-nya, bukan otomatis dari link.
-        try:
-            invite = await interaction.user.voice.channel.create_invite(
-                target_type=discord.InviteTarget.embedded_application,
-                target_application_id=YOUTUBE_TOGETHER_APP_ID,
-                max_age=3600,
-                unique=True,
-            )
-        except Exception as e:
-            print(f"[nonton] gagal buat invite Activity: {type(e).__name__}: {e}")
-            embed.set_footer(
-                text="Activity YouTube Together gagal dibuat (mungkin bot "
-                     "tidak punya izin Create Invite di voice channel ini), "
-                     "jadi link-nya kubuka biasa ya~"
-            )
-            view.add_item(discord.ui.Button(
-                label="Buka link", style=discord.ButtonStyle.link, url=link))
-        else:
-            embed.set_footer(
-                text="Klik Gabung nonton buat masuk Activity YouTube "
-                     "Together di voice channel ini. Videonya dipilih di "
-                     "dalam Activity ya~"
-            )
-            view.add_item(discord.ui.Button(
-                label="Gabung nonton", style=discord.ButtonStyle.link,
-                url=invite.url))
-    else:
-        # Activity resmi Discord hanya YouTube; link lain tidak bisa
-        # diputar di dalam voice, jadi dibuka di browser masing-masing.
+    # Activity ATHENIA sendiri di voice channel pengguna, untuk semua link
+    # yang didukung. Invite tidak bisa membawa link, jadi link ditempel
+    # lagi di panel Activity (host yang menempel, penonton mengikuti).
+    try:
+        invite = await interaction.user.voice.channel.create_invite(
+            target_type=discord.InviteTarget.embedded_application,
+            target_application_id=ATHENIA_APP_ID,
+            max_age=3600,
+            unique=True,
+        )
+    except Exception as e:
+        print(f"[nonton] gagal buat invite Activity: {type(e).__name__}: {e}")
         embed.set_footer(
-            text="Nonton bareng di dalam voice hanya bisa untuk YouTube, "
-                 "jadi link ini dibuka di browser masing-masing ya~"
+            text="Activity nonton gagal dibuat (mungkin bot tidak punya "
+                 "izin Create Invite di voice channel ini), jadi link-nya "
+                 "kubuka biasa ya~"
         )
         view.add_item(discord.ui.Button(
             label="Buka link", style=discord.ButtonStyle.link, url=link))
+    else:
+        embed.set_footer(
+            text="Klik Gabung nonton buat masuk panel nonton di voice "
+                 "channel ini, lalu tempel lagi link-nya di panel ya~ "
+                 "Yang pertama masuk jadi host, yang lain mengikuti."
+        )
+        view.add_item(discord.ui.Button(
+            label="Gabung nonton", style=discord.ButtonStyle.link,
+            url=invite.url))
     await interaction.followup.send(embed=embed, view=view)
 
 
@@ -4463,15 +4875,33 @@ def _hapus_file_tts(path: str | None):
 
 
 async def _jalankan_server_tts():
-    """Server HTTP kecil untuk file TTS, supaya Lavalink bisa memutarnya."""
-    os.makedirs(TTS_DIR, exist_ok=True)
-    app = web.Application()
-    app.router.add_static("/tts/", TTS_DIR, show_index=False)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", TTS_PORT)
-    await site.start()
-    print(f"[tts] server file TTS jalan di :{TTS_PORT} (base {_tts_base_url()})")
+    """Server HTTP bot: file TTS untuk Lavalink + halaman Activity nonton
+    (/, /health, /ws). Satu app aiohttp, bind port Activity (env PORT,
+    default 8080) dan port TTS bila berbeda. Kegagalan membuka port tidak
+    boleh menggagalkan bot: error dicatat, bot tetap jalan."""
+    try:
+        os.makedirs(TTS_DIR, exist_ok=True)
+        app = web.Application()
+        _tambah_route_activity(app)
+        app.router.add_static("/tts/", TTS_DIR, show_index=False)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port_terbuka = []
+        for port in dict.fromkeys((ACTIVITY_PORT, TTS_PORT)):
+            try:
+                site = web.TCPSite(runner, "0.0.0.0", port)
+                await site.start()
+                port_terbuka.append(port)
+            except Exception as e:
+                print(f"[web] gagal membuka port {port}: {type(e).__name__}: {e}")
+        if port_terbuka:
+            print(f"[web] server Activity + TTS jalan di port {port_terbuka} "
+                  f"(TTS base {_tts_base_url()})")
+        else:
+            print("[web] server web gagal jalan; bot tetap lanjut tanpa Activity")
+    except Exception as e:
+        print(f"[web] server web gagal jalan: {type(e).__name__}: {e}; "
+              "bot tetap lanjut")
 
 
 @tasks.loop(minutes=5)
