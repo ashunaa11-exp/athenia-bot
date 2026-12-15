@@ -28,6 +28,9 @@
 #   Stop merah. Lebar tombol mengikuti isi label (Discord mengatur lebar
 #   tombol dari isi label; tidak ada cara mengatur lebar piksel langsung).
 #   /leave  - bot keluar dari voice channel
+#   /nonton <link> - nonton bareng di voice: YouTube via Activity YouTube
+#             Together; platform publik lain / link video langsung hanya
+#             metadata + tombol buka link; layanan DRM ditolak
 #   /music  - bantuan
 #   /help   - bantuan (sama seperti /music)
 #   /musiccard <nama> <lagu> [artis] [untuk] [spotify] [playlist] - buat
@@ -2847,6 +2850,7 @@ def embed_bantuan() -> discord.Embed:
             "🎵 `/lirik [judul]` — Lihat lirik lagu yang sedang diputar / cari lirik\n"
             "🎛️ Panel *Sedang Diputar* punya tombol teks: baris atas Previous, Pause, Skip, Stop; baris bawah Shuffle, Repeat, Queue — biru saat idle, hijau saat aktif. Tombol panel hanya bisa dipakai yang request lagu yang sedang diputar\n"
             "👋 `/leave` — Keluar dari voice\n"
+            "📺 `/nonton <link>` — Nonton bareng di voice channel: link YouTube dibuka sebagai Activity YouTube Together; link TikTok/Reels/Twitch/platform publik lain & link video langsung (.mp4/.m3u8/dll) ditampilkan infonya + tombol buka link (layanan DRM tidak didukung)\n"
             "🎶 `/playlist buat <nama>` — Buat playlist dengan nama sendiri\n"
             "🎶 `/playlist tambah <nama> <judul/link>` — Tambah lagu ke playlist\n"
             "🎶 `/playlist putar <nama>` — Putar semua lagu di playlist\n"
@@ -2881,6 +2885,194 @@ async def music_help(interaction: discord.Interaction):
 @bot.tree.command(name="help", description="Bantuan — daftar semua command yang tersedia")
 async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed_bantuan())
+
+
+# ---------- /nonton — nonton bareng di voice (Discord Activity) ----------
+# Activity resmi Discord untuk nonton bareng hanya YouTube Together, jadi
+# hanya link YouTube yang bisa dibuka sebagai Activity di voice channel.
+# Link platform publik lain / stream langsung tidak bisa diputar di dalam
+# Discord: bot menampilkan metadata + tombol buka link, jujur apa adanya.
+# Layanan berlangganan ber-DRM ditolak.
+
+YOUTUBE_TOGETHER_APP_ID = 880218394199220334
+
+_HOST_DRM = (
+    "netflix.com", "disneyplus.com", "primevideo.com", "vidio.com",
+    "crunchyroll.com", "max.com", "hbomax.com", "hulu.com",
+    "tv.apple.com", "paramountplus.com", "peacocktv.com",
+)
+
+_PLATFORM_NONTON = (
+    (("youtube.com", "youtu.be"), "YouTube"),
+    (("tiktok.com",), "TikTok"),
+    (("instagram.com",), "Instagram"),
+    (("twitter.com", "x.com"), "Twitter/X"),
+    (("facebook.com", "fb.watch"), "Facebook Watch"),
+    (("twitch.tv",), "Twitch"),
+    (("kick.com",), "Kick"),
+    (("bilibili.com", "b23.tv"), "Bilibili"),
+    (("vimeo.com",), "Vimeo"),
+    (("dailymotion.com", "dai.ly"), "Dailymotion"),
+)
+
+_EKSTENSI_LANGSUNG = (".mp4", ".mkv", ".webm", ".mov", ".m3u8", ".mpd")
+
+
+def _host_cocok(host: str, daftar: tuple[str, ...]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in daftar)
+
+
+def klasifikasi_link_nonton(url: str) -> tuple[str | None, str | None]:
+    """Klasifikasikan link /nonton. Mengembalikan (jenis, label):
+    jenis 'youtube' / 'platform' / 'langsung' / 'drm', atau (None, None)
+    kalau link tidak dikenal / tidak didukung."""
+    try:
+        bagian = urllib.parse.urlparse(url)
+    except Exception:
+        return None, None
+    if bagian.scheme not in ("http", "https") or not bagian.hostname:
+        return None, None
+    host = bagian.hostname.lower()
+    if _host_cocok(host, _HOST_DRM):
+        return "drm", None
+    for daftar_host, label in _PLATFORM_NONTON:
+        if _host_cocok(host, daftar_host):
+            return ("youtube" if label == "YouTube" else "platform"), label
+    # Tautan langsung video/stream (termasuk CDN langsung dan hasil bot
+    # File-to-Link Telegram, yang URL-nya berakhiran ekstensi file).
+    if bagian.path.lower().endswith(_EKSTENSI_LANGSUNG):
+        return "langsung", "Link video langsung"
+    return None, None
+
+
+async def metadata_video(url: str, pakai_cookies: bool = False) -> dict:
+    """Ambil metadata video (judul/thumbnail/durasi/pengunggah) via yt-dlp,
+    sama seperti jalur link di /play. Kegagalan metadata tidak boleh
+    menggagalkan command: kembalikan dict kosong."""
+    import subprocess
+    import sys
+
+    def _jalankan() -> dict:
+        try:
+            perintah = [sys.executable, "-m", "yt_dlp", "--no-playlist",
+                        "--no-warnings", "--dump-single-json"]
+            if pakai_cookies:
+                cookies = _file_cookies_youtube()
+                if cookies:
+                    perintah += ["--cookies", cookies]
+            perintah.append(url)
+            out = subprocess.run(perintah, capture_output=True, text=True,
+                                 timeout=20)
+            if out.returncode != 0 or not (out.stdout or "").strip():
+                return {}
+            data = json.loads(out.stdout)
+            if not isinstance(data, dict):
+                return {}
+            # Playlist/channel: ambil entri pertama kalau ada.
+            entri = data.get("entries")
+            if isinstance(entri, list) and entri and isinstance(entri[0], dict):
+                data = entri[0]
+            return {
+                "judul": (data.get("title") or "").strip(),
+                "thumbnail": (data.get("thumbnail") or "").strip(),
+                "durasi": data.get("duration") or 0,
+                "live": bool(data.get("is_live")),
+                "pengunggah": (data.get("uploader") or data.get("channel") or "").strip(),
+            }
+        except Exception as e:
+            print(f"[nonton] metadata gagal untuk '{url}': {e}")
+            return {}
+
+    return await asyncio.to_thread(_jalankan)
+
+
+@bot.tree.command(name="nonton", description="Nonton bareng di voice channel dari link video (YouTube Together)")
+@app_commands.describe(link="Link YouTube / TikTok / platform publik lain / link video langsung (.mp4, .m3u8, ...)")
+async def nonton(interaction: discord.Interaction, link: str):
+    # Cek voice DULU sebelum defer, pola yang sama seperti /play.
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        await interaction.response.send_message(
+            "Masuk dulu ke voice channel ya, baru kita bisa nonton bareng~ 📺",
+            ephemeral=True,
+        )
+        return
+    link = link.strip().strip("<>")
+    jenis, label = klasifikasi_link_nonton(link)
+    if jenis == "drm":
+        await interaction.response.send_message(
+            "Link itu dari layanan berlangganan ber-DRM, jadi tidak bisa "
+            "diputar lewat bot ya~ Coba link YouTube, TikTok, platform "
+            "publik lain, atau link video langsung (.mp4/.m3u8/dll).",
+            ephemeral=True,
+        )
+        return
+    if jenis is None:
+        await interaction.response.send_message(
+            "Link itu belum kudukung~ Yang bisa: YouTube, TikTok, "
+            "Instagram Reels, Twitter/X, Facebook Watch, Twitch, Kick, "
+            "Bilibili, Vimeo, Dailymotion, atau link video langsung "
+            "berakhiran .mp4/.mkv/.webm/.mov/.m3u8/.mpd.",
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer()
+    meta = await metadata_video(link, pakai_cookies=(jenis == "youtube"))
+    judul = (meta.get("judul") or f"Video {label}")[:200]
+    baris = [f"[{judul}]({link})"]
+    if meta.get("pengunggah"):
+        baris.append(meta["pengunggah"][:100])
+    durasi = "LIVE" if meta.get("live") else (
+        format_durasi(int(meta["durasi"])) if meta.get("durasi") else ""
+    )
+    baris.append(f"{label} • {durasi}" if durasi else label)
+    baris.append(f"Diminta oleh {interaction.user.name}")
+    embed = discord.Embed(
+        title="📺 Nonton Bareng",
+        description="\n".join(baris),
+        color=discord.Color.from_rgb(255, 255, 255),
+    )
+    thumbnail = meta.get("thumbnail") or ""
+    if thumbnail.startswith("http"):
+        embed.set_thumbnail(url=thumbnail)
+    view = discord.ui.View(timeout=None)
+    if jenis == "youtube":
+        # Activity YouTube Together di voice channel pengguna. Video
+        # dipilih/di-queue di dalam Activity-nya, bukan otomatis dari link.
+        try:
+            invite = await interaction.user.voice.channel.create_invite(
+                target_type=discord.InviteTarget.embedded_application,
+                target_application_id=YOUTUBE_TOGETHER_APP_ID,
+                max_age=3600,
+                unique=True,
+            )
+        except Exception as e:
+            print(f"[nonton] gagal buat invite Activity: {type(e).__name__}: {e}")
+            embed.set_footer(
+                text="Activity YouTube Together gagal dibuat (mungkin bot "
+                     "tidak punya izin Create Invite di voice channel ini), "
+                     "jadi link-nya kubuka biasa ya~"
+            )
+            view.add_item(discord.ui.Button(
+                label="Buka link", style=discord.ButtonStyle.link, url=link))
+        else:
+            embed.set_footer(
+                text="Klik Gabung nonton buat masuk Activity YouTube "
+                     "Together di voice channel ini. Videonya dipilih di "
+                     "dalam Activity ya~"
+            )
+            view.add_item(discord.ui.Button(
+                label="Gabung nonton", style=discord.ButtonStyle.link,
+                url=invite.url))
+    else:
+        # Activity resmi Discord hanya YouTube; link lain tidak bisa
+        # diputar di dalam voice, jadi dibuka di browser masing-masing.
+        embed.set_footer(
+            text="Nonton bareng di dalam voice hanya bisa untuk YouTube, "
+                 "jadi link ini dibuka di browser masing-masing ya~"
+        )
+        view.add_item(discord.ui.Button(
+            label="Buka link", style=discord.ButtonStyle.link, url=link))
+    await interaction.followup.send(embed=embed, view=view)
 
 
 # ---------- Putar musik dari chat AI (/chat / channel AI) ----------
