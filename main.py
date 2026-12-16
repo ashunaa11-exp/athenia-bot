@@ -6,7 +6,10 @@
 #   dan mengirimkannya ke voice channel. Bot hanya mengirim perintah putar /
 #   skip / pause dan mengelola antrean — jadi jalur audionya sama dengan
 #   bot musik besar seperti Jockie Music.
-#   jaga_node reconnect otomatis kalau node Lavalink putus / tidak CONNECTED.
+#   Multi-node Lavalink (16 Des 2026): bot terhubung ke beberapa node
+#   sekaligus (utama dari env, MilloHost, Vinster, Lavalink sendiri);
+#   play memakai node sehat berprioritas tertinggi, jadi satu node mati
+#   tidak mematikan musik. jaga_node menyambung ulang node yang putus.
 #   Tidak ada restart otomatis terjadwal (dihapus 16 Des 2026 atas permintaan
 #   pengguna; restart harian berulang kali memicu error).
 #
@@ -58,8 +61,10 @@
 #   DISCORD_TOKEN=...            (wajib)
 #   SPOTIFY_CLIENT_ID=...        (opsional; hanya fallback kalau halaman embed gagal)
 #   SPOTIFY_CLIENT_SECRET=...    (opsional; idem)
-#   LAVALINK_HOST=...            (default: lavalink.railway.internal)
+#   LAVALINK_HOST=...            (node utama; default: lavalink.railway.internal)
 #   LAVALINK_PORT=...            (default: 2333)
+#   LAVALINK_SCHEME=...          (default: http)
+#   LAVALINK_OWN_PASSWORD=...    (node Lavalink sendiri, cadangan terakhir)
 #   LAVALINK_PASSWORD=...
 #   GEMINI_API_KEY=...        (untuk /chat; gratis dari Google AI Studio)        (default: ashuna-lavalink-pass)
 #
@@ -121,6 +126,35 @@ LAVALINK_HOST = os.getenv("LAVALINK_HOST", "lavalink.railway.internal")
 LAVALINK_PORT = int(os.getenv("LAVALINK_PORT", "2333"))
 LAVALINK_SCHEME = os.getenv("LAVALINK_SCHEME", "http")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "ashuna-lavalink-pass")
+LAVALINK_OWN_PASSWORD = os.getenv("LAVALINK_OWN_PASSWORD", "ashuna-lavalink-pass")
+
+# Multi-node Lavalink, urutan = prioritas. Node utama dari env (sekarang
+# TriniumHost), lalu node publik Lavalink murni yang sudah dites hidup
+# (16 Des 2026: version + pencarian judul + link YouTube langsung),
+# terakhir Lavalink sendiri di Railway. Password node publik di bawah
+# adalah password publik yang diumumkan penyedianya, bukan rahasia.
+# Kalau node utama dari env sama dengan Lavalink sendiri, entri cadangan
+# terakhir dibuang supaya tidak ada node ganda.
+def _daftar_node_lavalink() -> list[tuple[str, str, str]]:
+    daftar = [
+        ("utama", f"{LAVALINK_SCHEME}://{LAVALINK_HOST}:{LAVALINK_PORT}",
+         LAVALINK_PASSWORD),
+        ("millohost", "https://lava-v4.millohost.my.id:443",
+         "https://discord.gg/mjS5J2K3ep"),
+        ("vinster", "https://freelavalinkvinster.in:443", "youshallnotpass"),
+        ("sendiri", "http://lavalink.railway.internal:2333",
+         LAVALINK_OWN_PASSWORD),
+    ]
+    hasil, uri_terlihat = [], set()
+    for identifier, uri, password in daftar:
+        if uri in uri_terlihat:
+            continue
+        uri_terlihat.add(uri)
+        hasil.append((identifier, uri, password))
+    return hasil
+
+
+DAFTAR_NODE_LAVALINK = _daftar_node_lavalink()
 
 # ---------- Chat AI (/chat) — Gemini gratis ----------
 # ATHENIA sekarang juga bisa ngobrol, bukan cuma musik. Persona: tengil,
@@ -1116,7 +1150,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             # Playlist YouTube: muat seluruh playlist lewat Lavalink.
             if _id_playlist_youtube(query):
                 try:
-                    hasil = await wavelink.Playable.search(query)
+                    hasil = await wavelink.Playable.search(query, node=node_prioritas())
                     daftar = _ke_daftar(hasil)
                     if daftar:
                         nama_pl = (
@@ -1135,7 +1169,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             if vid:
                 try:
                     hasil = await wavelink.Playable.search(
-                        f"https://music.youtube.com/watch?v={vid}"
+                        f"https://music.youtube.com/watch?v={vid}", node=node_prioritas()
                     )
                     daftar = _ke_daftar(hasil)
                     if daftar and vid in (daftar[0].uri or ""):
@@ -1155,7 +1189,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             #    mengandung ID video yang diminta.
             if vid:
                 try:
-                    hasil = await wavelink.Playable.search(query)
+                    hasil = await wavelink.Playable.search(query, node=node_prioritas())
                     daftar = _ke_daftar(hasil)
                     if daftar and vid in (daftar[0].uri or ""):
                         t = daftar[0]
@@ -1171,7 +1205,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             stream = await stream_url_youtube(query)
             if stream:
                 try:
-                    hasil = await wavelink.Playable.search(stream)
+                    hasil = await wavelink.Playable.search(stream, node=node_prioritas())
                     daftar = _ke_daftar(hasil)
                     if daftar:
                         t = daftar[0]
@@ -1193,7 +1227,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             if q:
                 try:
                     hasil = await wavelink.Playable.search(
-                        q, source=wavelink.TrackSource.YouTubeMusic
+                        q, source=wavelink.TrackSource.YouTubeMusic, node=node_prioritas()
                     )
                     daftar = _ke_daftar(hasil)
                     if daftar:
@@ -1214,7 +1248,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             # hanya kalau hasilnya memang video yang diminta (URI
             # mengandung ID videonya) — kalau tidak, gagal saja.
             try:
-                hasil = await wavelink.Playable.search(query)
+                hasil = await wavelink.Playable.search(query, node=node_prioritas())
             except Exception as e:
                 print(f"[lavalink] URL mentah gagal untuk '{query}': {e}")
                 return [], None
@@ -1228,11 +1262,11 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
                 return [], None
             return daftar, None
         if URL_RE.match(query):
-            hasil = await wavelink.Playable.search(query)
+            hasil = await wavelink.Playable.search(query, node=node_prioritas())
         else:
             # Sumber utama: YouTube Music.
             hasil = await wavelink.Playable.search(
-                query, source=wavelink.TrackSource.YouTubeMusic
+                query, source=wavelink.TrackSource.YouTubeMusic, node=node_prioritas()
             )
         return _ke_daftar(hasil), None
     except Exception as e:
@@ -1448,34 +1482,85 @@ def _node_sehat(node) -> bool:
     return ws is not None and ws.is_connected()
 
 
-async def hubungkan_node() -> bool:
-    """Hubungkan bot ke server Lavalink. Kalau node sudah ada dan sehat,
-    tidak perlu apa-apa. Kalau node ada tapi TIDAK sehat (mis. Lavalink
-    di-restart), node basi itu dibuang dulu (close+eject) lalu hubungkan
-    ulang — wavelink 3.5.2 TIDAK reconnect otomatis, jadi ini harus
-    dilakukan manual, kalau tidak bot diam saja tanpa Lavalink."""
-    nodes = wavelink.Pool.nodes
-    if any(_node_sehat(n) for n in nodes.values()):
-        return True
-    for node in list(nodes.values()):
+def node_prioritas():
+    """Node sehat berprioritas tertinggi menurut DAFTAR_NODE_LAVALINK.
+
+    wavelink Pool.get_node() memilih node CONNECTED dengan player
+    paling sedikit, bukan prioritas kita, jadi pemilihan untuk play
+    dan pencarian dilakukan sendiri di sini. Mengembalikan None
+    kalau tidak ada node sehat."""
+    for identifier, _uri, _password in DAFTAR_NODE_LAVALINK:
+        node = wavelink.Pool.nodes.get(identifier)
+        if node is not None and _node_sehat(node):
+            return node
+    return None
+
+
+_percobaan_node: dict[str, float] = {}
+
+
+async def _hubungkan_satu_node(identifier: str, uri: str, password: str) -> bool:
+    """Hubungkan satu node; kegagalannya tidak menggagalkan node lain."""
+    lama = wavelink.Pool.nodes.get(identifier)
+    if lama is not None:
+        if _node_sehat(lama):
+            return True
         try:
-            await node.close(eject=True)
+            await lama.close(eject=True)
         except Exception as e:
-            print(f"[lavalink] gagal menutup node basi: {e}")
+            print(f"[lavalink] gagal menutup node basi {identifier}: {e}")
+    _percobaan_node[identifier] = time.monotonic()
     try:
         node = wavelink.Node(
-            uri=f"{LAVALINK_SCHEME}://{LAVALINK_HOST}:{LAVALINK_PORT}",
-            password=LAVALINK_PASSWORD,
+            identifier=identifier,
+            uri=uri,
+            password=password,
             # Tetap di voice channel seperti sebelumnya — jangan keluar
             # sendiri kalau antrean habis atau semua orang keluar sebentar.
             inactive_player_timeout=None,
         )
-        await wavelink.Pool.connect(nodes=[node], client=bot)
-        print(f"[lavalink] node terhubung: {LAVALINK_HOST}:{LAVALINK_PORT}")
-        return True
+        # Pool.connect menelan error auth/koneksi per node dan hanya
+        # mendaftarkan node yang berhasil, jadi keberhasilan dicek dari
+        # isi Pool sesudahnya. Timeout supaya satu node yang menggantung
+        # tidak menahan startup / jaga_node.
+        await asyncio.wait_for(
+            wavelink.Pool.connect(nodes=[node], client=bot), timeout=25
+        )
     except Exception as e:
-        print(f"[lavalink] gagal terhubung ({LAVALINK_HOST}:{LAVALINK_PORT}): {e}")
+        print(f"[lavalink] gagal terhubung node {identifier} ({uri}): {e}")
         return False
+    if identifier in wavelink.Pool.nodes:
+        print(f"[lavalink] node terhubung: {identifier} ({uri})")
+        return True
+    print(f"[lavalink] gagal terhubung node {identifier} ({uri})")
+    return False
+
+
+async def hubungkan_node(paksa: bool = False) -> bool:
+    """Pastikan semua node di DAFTAR_NODE_LAVALINK terhubung.
+
+    Node yang sudah sehat dibiarkan; yang hilang/putus disambung ulang
+    bersamaan. Percobaan ulang per node dibatasi sekali per 2 menit
+    (kecuali paksa, atau tidak ada satu pun node sehat) supaya node
+    publik yang mati tidak dihantam terus. Mengembalikan True kalau
+    minimal satu node sehat."""
+    ada_sehat = node_prioritas() is not None
+    sekarang = time.monotonic()
+    tugas = []
+    for identifier, uri, password in DAFTAR_NODE_LAVALINK:
+        node = wavelink.Pool.nodes.get(identifier)
+        if node is not None and _node_sehat(node):
+            continue
+        terakhir = _percobaan_node.get(identifier, 0.0)
+        if not paksa and ada_sehat and sekarang - terakhir < 120:
+            continue
+        tugas.append(_hubungkan_satu_node(identifier, uri, password))
+    if tugas:
+        await asyncio.gather(*tugas, return_exceptions=True)
+    sehat = [i for i, _u, _p in DAFTAR_NODE_LAVALINK
+             if (n := wavelink.Pool.nodes.get(i)) is not None and _node_sehat(n)]
+    print(f"[lavalink] node sehat: {sehat or 'tidak ada'}")
+    return bool(sehat)
 
 
 _node_tidak_sehat_sejak = None
@@ -1483,30 +1568,33 @@ _node_tidak_sehat_sejak = None
 
 @tasks.loop(seconds=30)
 async def jaga_node():
-    """Periksa node Lavalink setiap 30 detik. Kalau tidak ada node yang
-    sehat, beri wavelink 60 detik untuk reconnect sendiri dulu; kalau
-    masih tidak sehat, buang node basi dan hubungkan ulang. Loop ini
-    tidak boleh mati karena satu percobaan gagal — semua error ditangkap
-    supaya pengecekan berikutnya tetap jalan."""
+    """Periksa semua node setiap 30 detik dan sambung ulang yang putus.
+
+    Selama masih ada satu node sehat, musik tetap jalan di node itu
+    dan node yang putus dicoba lagi berkala. Darurat hanya kalau tidak
+    ada satu pun node sehat: beri wavelink 60 detik untuk reconnect
+    sendiri dulu, baru hubungkan ulang semuanya. Loop ini tidak boleh
+    mati karena satu percobaan gagal."""
     global _node_tidak_sehat_sejak
     try:
-        if any(_node_sehat(n) for n in wavelink.Pool.nodes.values()):
+        if node_prioritas() is not None:
             _node_tidak_sehat_sejak = None
+            await hubungkan_node()
             return
         sekarang = datetime.now(tz=ZoneInfo("Asia/Jakarta"))
         if _node_tidak_sehat_sejak is None:
             _node_tidak_sehat_sejak = sekarang
             print(
                 "[jaga-node] tidak ada node sehat "
-                f"(status: {[n.status.name for n in wavelink.Pool.nodes.values()]}) — "
+                f"(status: {[(i, n.status.name) for i, n in wavelink.Pool.nodes.items()]}) — "
                 "tunggu 60 detik, beri wavelink kesempatan reconnect sendiri"
             )
             return
         if (sekarang - _node_tidak_sehat_sejak).total_seconds() < 60:
             return
-        print("[jaga-node] node tidak sehat >60 detik — hubungkan ulang")
+        print("[jaga-node] tidak ada node sehat >60 detik — hubungkan ulang semua node")
         _node_tidak_sehat_sejak = None
-        await hubungkan_node()
+        await hubungkan_node(paksa=True)
     except Exception as e:
         print(f"[jaga-node] error (loop tetap jalan): {e}")
 
@@ -1573,8 +1661,8 @@ async def on_ready():
     await _sinkron_command()
     print(f"ATHENIA online sebagai {bot.user} | Spotify: {'OK' if SPOTIFY_OK else 'belum dikonfigurasi'}")
     print(f"Slash commands: {len(bot.tree.get_commands())}")
-    print(f"[lavalink] node: {LAVALINK_SCHEME}://{LAVALINK_HOST}:{LAVALINK_PORT}")
-    await hubungkan_node()
+    print("[lavalink] daftar node: " + ", ".join(f"{i}={u}" for i, u, _p in DAFTAR_NODE_LAVALINK))
+    await hubungkan_node(paksa=True)
     if not jaga_node.is_running():
         jaga_node.start()
 
@@ -1884,7 +1972,7 @@ async def pastikan_player(interaction: discord.Interaction) -> wavelink.Player |
     for percobaan in (1, 2):
         try:
             player = await asyncio.wait_for(
-                channel.connect(cls=wavelink.Player), timeout=30
+                channel.connect(cls=wavelink.Player, nodes=[node_prioritas()]), timeout=30
             )
             break
         except Exception as e:
@@ -3534,7 +3622,7 @@ async def pastikan_player_suara(guild: discord.Guild,
     for percobaan in (1, 2):
         try:
             player = await asyncio.wait_for(
-                voice_channel.connect(cls=wavelink.Player), timeout=30
+                voice_channel.connect(cls=wavelink.Player, nodes=[node_prioritas()]), timeout=30
             )
             break
         except Exception as e:
