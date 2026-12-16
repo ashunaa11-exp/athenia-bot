@@ -6,8 +6,9 @@
 #   dan mengirimkannya ke voice channel. Bot hanya mengirim perintah putar /
 #   skip / pause dan mengelola antrean — jadi jalur audionya sama dengan
 #   bot musik besar seperti Jockie Music.
-#   Bot restart sendiri tiap hari jam 04:00 WIB (anti voice-timeout basi),
-#   dan jaga_node reconnect otomatis kalau node Lavalink putus / tidak CONNECTED.
+#   jaga_node reconnect otomatis kalau node Lavalink putus / tidak CONNECTED.
+#   Tidak ada restart otomatis terjadwal (dihapus 16 Des 2026 atas permintaan
+#   pengguna; restart harian berulang kali memicu error).
 #
 # Command:
 #   /play <link spotify / link youtube / judul lagu> - putar / tambah ke antrean
@@ -1510,59 +1511,72 @@ async def jaga_node():
         print(f"[jaga-node] error (loop tetap jalan): {e}")
 
 
-def _ada_yang_memutar() -> bool:
-    """True kalau ada guild yang sedang memutar lagu saat ini."""
-    for node in wavelink.Pool.nodes.values():
-        for player in node.players.values():
-            if getattr(player, "current", None) is not None:
-                return True
-    return False
+def _payload_dengan_entry_point(payload_lokal: list, command_existing: list) -> list:
+    """Payload sinkronisasi command global yang mempertahankan Entry Point
+    command milik Activity (type 4).
+
+    Sejak Activity "ATHENIA Nonton" diaktifkan, Discord membuat Entry
+    Point command yang dikelola Discord sendiri. Sinkronisasi biasa
+    (tree.sync) mengirim daftar command lokal saja sebagai bulk
+    overwrite, sehingga Discord menolaknya karena Entry Point command
+    itu akan ikut terhapus ("cannot remove this app's Entry Point
+    command") — terbukti 16 Des 2026, kegagalannya menghentikan
+    on_ready sebelum bot sempat terhubung ke node musik. Jadi Entry
+    Point yang sudah ada di Discord dibawa apa adanya ke payload."""
+    hasil = list(payload_lokal)
+    if any(p.get("type") == 4 for p in hasil):
+        return hasil
+    for command in command_existing or []:
+        if command.get("type") != 4:
+            continue
+        entry = {
+            kunci: command[kunci]
+            for kunci in (
+                "name",
+                "description",
+                "type",
+                "handler",
+                "contexts",
+                "integration_types",
+                "default_member_permissions",
+                "nsfw",
+            )
+            if command.get(kunci) is not None
+        }
+        hasil.append(entry)
+        break
+    return hasil
 
 
-_restart_harian_terakhir = None
-_waktu_start_proses = datetime.now(ZoneInfo("Asia/Jakarta"))
-
-
-@tasks.loop(minutes=1)
-async def restart_harian():
-    """Restart bot tiap hari jam 04:00 WIB (Railway me-restart container
-    otomatis setelah proses keluar). Voice timeout kambuh tiap 2-3 hari
-    kalau bot jalan terus tanpa restart; jam 04:00 dipilih karena sepi.
-    Kalau ada yang sedang memutar lagu, restart ditunda sampai tidak ada
-    yang memutar, paling lambat jam 04:30.
-
-    Dua pengaman dari kejadian 15 Des 2026 (bot offline berjam-jam):
-    (1) keluar dengan kode 1, bukan 0 — Restart Policy Railway
-    "On Failure" tidak me-restart container yang keluar dengan kode 0;
-    (2) hanya restart kalau proses ini sudah jalan sejak sebelum jam
-    03:55 — tanpa ini, container yang baru dinyalakan Railway pada
-    jendela 04:00-04:29 langsung keluar lagi berulang-ulang karena
-    catatan restart terakhir hanya di memori dan ikut ter-reset."""
-    global _restart_harian_terakhir
-    now = datetime.now(ZoneInfo("Asia/Jakarta"))
-    if _restart_harian_terakhir == now.date():
-        return
-    batas_start = now.replace(hour=3, minute=55, second=0, microsecond=0)
-    if _waktu_start_proses >= batas_start:
-        return
-    if now.hour == 4 and ((now.minute < 30 and not _ada_yang_memutar()) or now.minute == 30):
-        _restart_harian_terakhir = now.date()
-        print("[restart-harian] restart terjadwal 04:00 WIB — keluar dengan kode 1, Railway akan me-restart container.")
-        await asyncio.sleep(1)
-        os._exit(1)
+async def _sinkron_command() -> None:
+    """Sinkronkan slash command global tanpa menghapus Entry Point
+    command Activity. Kegagalan sinkronisasi hanya dicatat di log dan
+    tidak boleh menghentikan bot: command yang sudah terdaftar di
+    Discord tetap bisa dipakai, dan koneksi node musik jauh lebih
+    penting daripada sinkronisasi ulang."""
+    try:
+        existing = await bot.http.get_global_commands(bot.application_id)
+        lokal = bot.tree._get_all_commands(guild=None)
+        payload = _payload_dengan_entry_point(
+            [command.to_dict(bot.tree) for command in lokal], existing
+        )
+        await bot.http.bulk_upsert_global_commands(
+            bot.application_id, payload=payload
+        )
+        print(f"[sync] {len(payload)} command global tersinkron (termasuk Entry Point Activity bila ada)")
+    except Exception as e:
+        print(f"[sync] gagal sinkronisasi command, bot tetap jalan: {e}")
 
 
 @bot.event
 async def on_ready():
-    await bot.tree.sync()
+    await _sinkron_command()
     print(f"ATHENIA online sebagai {bot.user} | Spotify: {'OK' if SPOTIFY_OK else 'belum dikonfigurasi'}")
     print(f"Slash commands: {len(bot.tree.get_commands())}")
     print(f"[lavalink] node: {LAVALINK_SCHEME}://{LAVALINK_HOST}:{LAVALINK_PORT}")
     await hubungkan_node()
     if not jaga_node.is_running():
         jaga_node.start()
-    if not restart_harian.is_running():
-        restart_harian.start()
 
 
 @bot.event
