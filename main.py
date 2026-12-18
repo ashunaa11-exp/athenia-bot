@@ -32,16 +32,11 @@
 #   Stop merah. Lebar tombol mengikuti isi label (Discord mengatur lebar
 #   tombol dari isi label; tidak ada cara mengatur lebar piksel langsung).
 #   /leave  - bot keluar dari voice channel
-#   /nonton <link> - nonton bareng di voice via Activity ATHENIA sendiri
-#             (panel pemutar + sinkronisasi host, server web aiohttp di
-#             proses yang sama, port env PORT default 8080); layanan DRM
-#             ditolak
 #   /music  - bantuan
 #   /help   - bantuan (sama seperti /music)
 #   /musiccard <nama> <lagu> [artis] [untuk] [spotify] [playlist] - buat
 #             music card JPG (nama + lagu favorit + foto profil Discord,
 #             gaya kartu ID; opsional: QR link Spotify + nama playlist)
-#   /ngomong <teks> - bot ngomong di voice channel (suara wanita, TTS)
 #   /playlist buat|tambah|putar|lihat|daftar|hapus|hapuslagu - playlist
 #             dengan nama sendiri (per server, disimpan di playlists.json)
 #   /chat <pesan> - ngobrol dengan ATHENIA (AI Gemini gratis; persona: tengil, clingy, blak-blakan;
@@ -95,16 +90,6 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
-
-# edge-tts dipakai /ngomong (suara wanita GadisNeural, di-retune gaya anime).
-# Di-import defensif supaya bot tetap jalan kalau dependensinya belum ada
-# (saat itu /ngomong fallback ke Google Translate TTS).
-try:
-    import edge_tts
-
-    EDGE_TTS_OK = True
-except Exception:
-    EDGE_TTS_OK = False
 
 # Pillow + qrcode dipakai /musiccard (render kartu JPG ala kartu ID).
 # Di-import defensif supaya bot tetap jalan kalau dependensinya belum ada.
@@ -431,10 +416,6 @@ class GuildState:
     lagu_saat_ini: wavelink.Playable | None = None
     # View tombol panel "Sedang Diputar" yang sedang aktif (hanya yang terbaru).
     view_panel: discord.ui.View | None = None
-    # /ngomong: True kalau bot join voice khusus untuk TTS (tidak ada musik).
-    tts_saja: bool = False
-    # True sejak potongan TTS pertama mulai diputar (untuk auto-leave).
-    tts_dimainkan: bool = False
     # /autoplay: True kalau bot lanjut memutar lagu mirip saat antrean habis.
     autoplay: bool = False
     # URI lagu yang sudah diputar lewat autoplay (anti pengulangan).
@@ -511,7 +492,7 @@ playlist_data = muat_playlist()
 # Dihitung dari WAKTU NYATA lagu diputar (bukan jumlah /play): dicatat saat
 # lagu mulai (on_wavelink_track_start) dan dikreditkan saat lagu selesai,
 # dilewati, atau berhenti (on_wavelink_track_end + exception/stuck).
-# Lagu yang gagal dimuat tidak dihitung; TTS /ngomong tidak dihitung;
+# Lagu yang gagal dimuat tidak dihitung;
 # jeda (pause) ikut terhitung karena dihitung dari jam dinding.
 # GLOBAL: semua server digabung — satu user, satu total, di mana pun dia
 # memutar. CATATAN: seperti playlists.json, file ini hilang saat redeploy
@@ -816,7 +797,6 @@ def info_track(track: wavelink.Playable) -> dict:
         "sumber": sumber,
         "requester_id": getattr(ex, "requester_id", 0),
         "requester_name": getattr(ex, "requester_name", ""),
-        "is_tts": getattr(ex, "is_tts", False),
         "durasi": (track.length // 1000) if track.length else 0,
         "is_stream": track.is_stream,
     }
@@ -828,7 +808,6 @@ def label_sumber(sumber: str) -> str:
         "youtube": "YouTube ▶️",
         "youtube_music": "YouTube Music 🎵",
         "soundcloud": "SoundCloud ☁️",
-        "tts": "🔊 Ngomong",
     }.get(sumber, sumber)
 
 
@@ -836,14 +815,13 @@ def _label_sumber_polos(sumber: str) -> str:
     """Label sumber untuk kartu minimal. SEMUA lagu dari link YouTube,
     pencarian judul, DAN link Spotify sumbernya 'YouTube' dengan logo
     YouTube ASLI (application emoji <:youtube:1577703630935433389>, diunggah
-    lewat Developer Portal — bukan emoji segitiga ▶️). SoundCloud dan
-    Ngomong tetap ditulis apa adanya (bukan YouTube). TIDAK PERNAH ditulis
+    lewat Developer Portal — bukan emoji segitiga ▶️). SoundCloud tetap
+    ditulis apa adanya. TIDAK PERNAH ditulis
     'FLAC / Lossless' — audio ATHENIA terkompresi, bukan FLAC asli."""
     if sumber in ("spotify", "youtube", "youtube_music", "search"):
         return "<:youtube:1577703630935433389> YouTube"
     return {
         "soundcloud": "SoundCloud",
-        "tts": "Ngomong",
     }.get(sumber, "<:youtube:1577703630935433389> YouTube")
 
 
@@ -918,7 +896,7 @@ def embed_antrean(player, guild_id: int) -> discord.Embed:
 
 def isi_extras(track: wavelink.Playable, *, requester_id: int, judul=None, artis=None,
                album=None, thumbnail=None, sumber="search", url=None,
-               is_tts=False, requester_name: str = ""):
+               requester_name: str = ""):
     """Simpan info tambahan di track (ikut terkirim ke Lavalink sebagai
     userData, jadi tetap ada saat lagu mulai diputar)."""
     track.extras.requester_id = requester_id
@@ -935,7 +913,6 @@ def isi_extras(track: wavelink.Playable, *, requester_id: int, judul=None, artis
     track.extras.sumber = sumber
     if url:
         track.extras.url = url
-    track.extras.is_tts = is_tts
 
 
 # ---------- Pencarian di Lavalink ----------
@@ -1460,10 +1437,8 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 
 async def setup_hook():
-    # Sekali saat bot start: server HTTP file TTS + bersih-bersih berkala.
-    asyncio.create_task(_jalankan_server_tts())
-    if not _bersihkan_tts.is_running():
-        _bersihkan_tts.start()
+    # Sekali saat bot start: server HTTP kecil untuk /health.
+    asyncio.create_task(_jalankan_server_web())
 
 
 bot.setup_hook = setup_hook
@@ -1702,12 +1677,6 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
         f"channel_teks={getattr(state.channel_teks, 'id', None)} "
         f"channel_ok={getattr(state.channel_teks_ok, 'id', None)}"
     )
-    if info["is_tts"]:
-        # Potongan TTS /ngomong: tidak ada embed, riwayat, atau status voice.
-        state.tts_dimainkan = True
-        return
-    # Lagu beneran mulai — bot tidak lagi "join khusus TTS".
-    state.tts_saja = False
     # Leaderboard global: catat awal pemutaran lagu ini.
     _lb_mulai(player.guild.id, payload.track)
     # Riwayat untuk tombol Previous: simpan lagu sebelumnya (maks. 50).
@@ -1773,8 +1742,7 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
         player = payload.player
         if player and player.guild:
             state = get_state(player.guild.id)
-            # Potongan TTS yang gagal cukup dicatat di log (judulnya URL).
-            if not info_track(payload.track)["is_tts"] and state.channel_teks:
+            if state.channel_teks:
                 try:
                     await state.channel_teks.send(
                         f"⚠️ **{payload.track.title}** gagal dimuat — dilewati ya."
@@ -1788,13 +1756,6 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
     # Lagu terakhir habis dan antrean kosong: hapus status voice channel.
     # Kalau masih ada lagu berikutnya, statusnya akan ditimpa oleh
     # on_wavelink_track_start lagu itu.
-    # Hapus file TTS lokal yang sudah selesai diputar.
-    try:
-        berkas = getattr(payload.track.extras, "tts_file", None)
-        if berkas:
-            _hapus_file_tts(berkas)
-    except Exception:
-        pass
     player = payload.player
     if player and player.guild and len(player.queue) == 0:
         await atur_status_voice(player, None)
@@ -1812,14 +1773,13 @@ async def on_wavelink_track_end(payload: wavelink.TrackEndEventPayload):
         state = get_state(player.guild.id)
         if state.autoplay:
             info = info_track(payload.track)
-            if not info["is_tts"]:
-                if state.stop_ditekan:
-                    # /stop yang menyebabkan track berhenti — jangan autoplay.
-                    state.stop_ditekan = False
-                else:
-                    asyncio.create_task(
-                        _autoplay_lanjut(player, player.guild.id, info)
-                    )
+            if state.stop_ditekan:
+                # /stop yang menyebabkan track berhenti — jangan autoplay.
+                state.stop_ditekan = False
+            else:
+                asyncio.create_task(
+                    _autoplay_lanjut(player, player.guild.id, info)
+                )
 
 
 async def _autoplay_lanjut(
@@ -2953,14 +2913,12 @@ def embed_bantuan() -> discord.Embed:
             "🎵 `/lirik [judul]` — Lihat lirik lagu yang sedang diputar / cari lirik\n"
             "🎛️ Panel *Sedang Diputar* punya tombol teks: baris atas Previous, Pause, Skip, Stop; baris bawah Shuffle, Repeat, Queue — biru saat idle, hijau saat aktif. Tombol panel hanya bisa dipakai yang request lagu yang sedang diputar\n"
             "👋 `/leave` — Keluar dari voice\n"
-            "📺 `/nonton <link>` — Nonton bareng di voice channel lewat panel Activity ATHENIA: YouTube/Twitch/Vimeo/Dailymotion & link video langsung (.mp4/.m3u8/dll) diputar di panel dan tersinkron dari host; TikTok/Reels/platform lain dibuka lewat tombol link (layanan DRM tidak didukung)\n"
             "🎶 `/playlist buat <nama>` — Buat playlist dengan nama sendiri\n"
             "🎶 `/playlist tambah <nama> <judul/link>` — Tambah lagu ke playlist\n"
             "🎶 `/playlist putar <nama>` — Putar semua lagu di playlist\n"
             "🎶 `/playlist lihat <nama>` • `/playlist daftar` — Lihat isi / semua playlist\n"
             "🎶 `/playlist hapus <nama>` • `/playlist hapuslagu <nama> <nomor>` — Hapus\n"
             "🎵 `/musiccard <nama> <lagu> [artis] [untuk] [spotify] [playlist]` — Buat music card JPG (nama + lagu favorit + foto profil Discord; opsional: QR link Spotify + nama playlist)\n"
-            "🔊 `/ngomong <teks>` — Bot ngomong di voice channel (suara wanita Indonesia, fasih; intonasi ikut emosi teks: senang/sedih/marah/semangat)\n"
             "💬 `/chat <pesan>` — Ngobrol dengan ATHENIA (AI: tengil, clingy, blak-blakan; kenal namamu, bisa minta lagu diputar)\n"
             "📚 `/belajar-coding <pertanyaan>` — Belajar coding dengan ATHENIA (tutor; OpenRouter: persona lembut, Agnes/Groq: persona tengil — khusus Dika, user lain ditolak)\n"
             "🧹 `/lupa` — Hapus ingatan obrolan + belajar codingmu dengan ATHENIA\n"
@@ -2988,605 +2946,6 @@ async def music_help(interaction: discord.Interaction):
 @bot.tree.command(name="help", description="Bantuan — daftar semua command yang tersedia")
 async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed_bantuan())
-
-
-# ---------- Activity Nonton ATHENIA (Embedded App) ----------
-# Panel nonton bareng buatan sendiri: halaman web + websocket sinkronisasi
-# yang dilayani proses bot yang sama (aiohttp). Di Discord, Activity dibuka
-# lewat invite target_application_id = ID aplikasi ATHENIA sendiri; URL
-# mapping di Developer Portal mengarah ke domain publik layanan bot ini:
-#   /          -> domain publik bot (halaman ini + /ws + /health)
-#   /.proxy/cdn     -> cdn.jsdelivr.net (SDK Discord + hls.js)
-#   /.proxy/youtube -> www.youtube-nocookie.com (embed YouTube)
-# Invite Activity tidak bisa membawa link, jadi link ditempel lagi di panel.
-
-ATHENIA_APP_ID = 1577162011429834864
-ACTIVITY_PORT = int(os.getenv("PORT", "8080"))
-
-# Kamar sinkronisasi per instance_id Activity:
-# {instance: {"url", "playing", "position", "updated_at", "host",
-#             "members": {conn_id: {"ws", "name"}}}}
-_kamar_nonton: dict[str, dict] = {}
-
-
-def _state_kamar(kamar: dict, conn_id: str) -> dict:
-    posisi = kamar["position"]
-    if kamar["playing"] and kamar["url"]:
-        posisi += max(0.0, time.time() - kamar["updated_at"])
-    return {
-        "type": "state",
-        "url": kamar["url"],
-        "playing": kamar["playing"],
-        "position": posisi,
-        "updated_at": time.time(),
-        "host": kamar["host"],
-        "you": conn_id,
-        "members": [m["name"] for m in kamar["members"].values()],
-    }
-
-
-async def _broadcast_kamar(kamar: dict):
-    for conn_id, anggota in list(kamar["members"].items()):
-        try:
-            await anggota["ws"].send_json(_state_kamar(kamar, conn_id))
-        except Exception:
-            pass
-
-
-async def _ws_nonton(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(heartbeat=30)
-    await ws.prepare(request)
-    conn_id = uuid.uuid4().hex[:12]
-    instance = None
-    try:
-        async for pesan in ws:
-            if pesan.type != aiohttp.WSMsgType.TEXT:
-                continue
-            try:
-                data = json.loads(pesan.data)
-            except Exception:
-                continue
-            jenis = data.get("type")
-            if jenis == "join":
-                instance = str(data.get("instance") or "tes")[:128]
-                nama = str(data.get("name") or "Penonton")[:50]
-                kamar = _kamar_nonton.setdefault(instance, {
-                    "url": "", "playing": False, "position": 0.0,
-                    "updated_at": time.time(), "host": conn_id,
-                    "members": {},
-                })
-                kamar["members"][conn_id] = {"ws": ws, "name": nama}
-                if kamar["host"] not in kamar["members"]:
-                    kamar["host"] = conn_id
-                await ws.send_json(_state_kamar(kamar, conn_id))
-                await _broadcast_kamar(kamar)
-                continue
-            if instance is None or instance not in _kamar_nonton:
-                continue
-            kamar = _kamar_nonton[instance]
-            if kamar["host"] != conn_id:
-                continue  # hanya host yang kontrolnya disiarkan
-            if jenis == "set_url":
-                kamar["url"] = str(data.get("url") or "")[:2000]
-                kamar["playing"] = True
-                kamar["position"] = 0.0
-                kamar["updated_at"] = time.time()
-            elif jenis in ("play", "pause", "seek"):
-                try:
-                    kamar["position"] = max(0.0, float(data.get("position") or 0))
-                except Exception:
-                    kamar["position"] = 0.0
-                kamar["updated_at"] = time.time()
-                if jenis == "play":
-                    kamar["playing"] = True
-                elif jenis == "pause":
-                    kamar["playing"] = False
-            else:
-                continue
-            await _broadcast_kamar(kamar)
-    except Exception as e:
-        print(f"[nonton] websocket error: {type(e).__name__}: {e}")
-    finally:
-        if instance and instance in _kamar_nonton:
-            kamar = _kamar_nonton[instance]
-            kamar["members"].pop(conn_id, None)
-            if not kamar["members"]:
-                del _kamar_nonton[instance]
-            else:
-                if kamar["host"] == conn_id:
-                    kamar["host"] = next(iter(kamar["members"]))
-                await _broadcast_kamar(kamar)
-    return ws
-
-
-async def _halaman_activity(request: web.Request) -> web.Response:
-    return web.Response(text=HALAMAN_NONTON_HTML, content_type="text/html")
-
-
-async def _health(request: web.Request) -> web.Response:
-    return web.Response(text="ok")
-
-
-def _tambah_route_activity(app: web.Application):
-    app.router.add_get("/", _halaman_activity)
-    app.router.add_get("/health", _health)
-    app.router.add_get("/ws", _ws_nonton)
-
-
-HALAMAN_NONTON_HTML = r"""<!DOCTYPE html>
-<html lang="id">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ATHENIA Nonton</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0b0b10; color: #f2f2f5; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; min-height: 100vh; padding: 16px; }
-  .wrap { max-width: 960px; margin: 0 auto; }
-  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
-  h1 { font-size: 22px; letter-spacing: .04em; }
-  h1 span { color: #f5c86b; }
-  #status { font-size: 13px; color: #b9b9c7; background: #17171f; border: 1px solid #262633; padding: 4px 10px; border-radius: 999px; }
-  .bar { display: flex; gap: 8px; margin-bottom: 12px; }
-  input[type=url] { flex: 1; min-width: 0; background: #17171f; border: 1px solid #2c2c3a; color: #f2f2f5; border-radius: 10px; padding: 12px 14px; font-size: 15px; outline: none; }
-  input[type=url]:focus { border-color: #f5c86b; }
-  input[type=url]:disabled { opacity: .5; }
-  button { background: #f5c86b; color: #171205; border: 0; border-radius: 10px; padding: 12px 20px; font-size: 15px; font-weight: 700; cursor: pointer; }
-  button:disabled { opacity: .45; cursor: default; }
-  button.ghost { background: #22222e; color: #f2f2f5; }
-  #layar { position: relative; aspect-ratio: 16/9; background: #000; border-radius: 14px; overflow: hidden; border: 1px solid #262633; display: flex; align-items: center; justify-content: center; }
-  #layar video, #layar iframe { width: 100%; height: 100%; border: 0; display: block; }
-  #pesan { padding: 28px; text-align: center; color: #b9b9c7; line-height: 1.6; max-width: 560px; }
-  #pesan a { color: #f5c86b; }
-  .kontrol { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
-  .kontrol input[type=range] { flex: 1; accent-color: #f5c86b; }
-  #waktu { font-size: 13px; color: #b9b9c7; min-width: 96px; text-align: right; font-variant-numeric: tabular-nums; }
-  #catatan { margin-top: 10px; font-size: 13px; color: #8f8fa3; line-height: 1.55; }
-  #penonton { margin-top: 14px; font-size: 13px; color: #b9b9c7; }
-  #penonton b { color: #f2f2f5; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>ATHENIA <span>Nonton</span></h1>
-    <div id="status">Menghubungkan…</div>
-  </header>
-  <div class="bar">
-    <input type="url" id="link" placeholder="Tempel link video di sini (mp4, m3u8, YouTube, Twitch, …)">
-    <button id="putar">Putar</button>
-  </div>
-  <div id="layar"><div id="pesan">Tempel link lalu tekan Putar. Semua yang gabung di voice ini nonton dari panel yang sama.</div></div>
-  <div class="kontrol" id="kontrol" hidden>
-    <button id="playpause" class="ghost">Jeda</button>
-    <input type="range" id="seek" min="0" max="1000" value="0">
-    <div id="waktu">0:00 / 0:00</div>
-  </div>
-  <div id="catatan"></div>
-  <div id="penonton"></div>
-</div>
-<script type="module">
-const CLIENT_ID = "1577162011429834864";
-const diDiscord = location.hostname.endsWith("discordsays.com");
-const proxy = diDiscord ? "/.proxy" : "";
-const params = new URLSearchParams(location.search);
-let instance = params.get("instance") || "tes";
-let namaSaya = params.get("name") || "Penonton";
-let sayaHost = false;
-let urlSekarang = "";
-let ws = null;
-let menerapkanRemote = false;
-let hls = null;
-
-const el = (id) => document.getElementById(id);
-const layar = el("layar"), statusEl = el("status"), catatan = el("catatan");
-
-const HOST_DRM = ["netflix.com","disneyplus.com","primevideo.com","vidio.com","crunchyroll.com","max.com","hbomax.com","hulu.com","tv.apple.com","paramountplus.com","peacocktv.com"];
-const PLATFORM_LAIN = ["tiktok.com","instagram.com","twitter.com","x.com","facebook.com","fb.watch","kick.com","bilibili.com","b23.tv"];
-function hostCocok(host, daftar) { return daftar.some(d => host === d || host.endsWith("." + d)); }
-function esc(s) { return s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
-
-function klasifikasi(url) {
-  let u;
-  try { u = new URL(url); } catch { return { jenis: "tidak" }; }
-  if (!/^https?:$/.test(u.protocol)) return { jenis: "tidak" };
-  const host = u.hostname.toLowerCase();
-  if (hostCocok(host, HOST_DRM)) return { jenis: "drm" };
-  const path = u.pathname.toLowerCase();
-  if (hostCocok(host, ["youtube.com", "youtu.be"])) {
-    let id = u.searchParams.get("v") || "";
-    if (!id) { const m = u.pathname.match(/\/(?:shorts|live|embed)\/([\w-]{6,})/) || u.pathname.match(/^\/([\w-]{6,})/); if (m) id = m[1]; }
-    return id ? { jenis: "youtube", id } : { jenis: "tidak" };
-  }
-  if (hostCocok(host, ["twitch.tv"])) {
-    const m = u.pathname.match(/^\/videos\/(\d+)/);
-    if (m) return { jenis: "twitch", video: m[1] };
-    const c = u.pathname.match(/^\/([\w]+)/);
-    return c ? { jenis: "twitch", channel: c[1] } : { jenis: "tidak" };
-  }
-  if (hostCocok(host, ["vimeo.com"])) {
-    const m = u.pathname.match(/(\d+)/);
-    return m ? { jenis: "vimeo", id: m[1] } : { jenis: "tidak" };
-  }
-  if (hostCocok(host, ["dailymotion.com", "dai.ly"])) {
-    const m = u.pathname.match(/\/video\/([\w]+)/) || u.pathname.match(/^\/([\w]+)/);
-    return m ? { jenis: "dailymotion", id: m[1] } : { jenis: "tidak" };
-  }
-  if (/\.(mp4|webm|mov|m3u8|mkv|mpd)$/.test(path)) return { jenis: "langsung", ext: path.split(".").pop() };
-  if (hostCocok(host, PLATFORM_LAIN)) return { jenis: "platform" };
-  return { jenis: "tidak" };
-}
-
-function tampilPesan(html) {
-  if (hls) { hls.destroy(); hls = null; }
-  layar.innerHTML = '<div id="pesan">' + html + "</div>";
-  el("kontrol").hidden = true;
-}
-
-async function muatHlsJs() {
-  if (window.Hls) return true;
-  const sumber = [proxy + "/cdn/npm/hls.js@1/dist/hls.min.js"];
-  if (diDiscord) sumber.push("/.proxy/cdn/npm/hls.js@1/dist/hls.min.js");
-  else sumber.push("https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js");
-  for (const src of sumber) {
-    try {
-      await new Promise((ok, gagal) => {
-        const s = document.createElement("script");
-        s.src = src; s.onload = ok; s.onerror = gagal;
-        document.head.appendChild(s);
-      });
-      if (window.Hls) return true;
-    } catch {}
-  }
-  return false;
-}
-
-async function putarLokal(url, posisi, playing) {
-  urlSekarang = url;
-  const k = klasifikasi(url);
-  catatan.textContent = "";
-  if (k.jenis === "drm") {
-    tampilPesan("Link itu dari layanan berlangganan ber-DRM, jadi tidak bisa diputar lewat bot ya~ Coba link YouTube, platform publik lain, atau link video langsung (.mp4/.m3u8/dll).");
-    return;
-  }
-  if (k.jenis === "tidak") {
-    tampilPesan("Link itu belum kudukung~ Yang bisa: YouTube, Twitch, Vimeo, Dailymotion, atau link video langsung berakhiran .mp4/.mkv/.webm/.mov/.m3u8/.mpd.");
-    return;
-  }
-  if (k.jenis === "platform") {
-    tampilPesan('Platform itu tidak mengizinkan videonya diputar di panel ini. <a href="' + esc(url) + '" target="_blank" rel="noopener">Buka link di tab baru</a> ya~');
-    return;
-  }
-  if (k.jenis === "youtube" || k.jenis === "twitch" || k.jenis === "vimeo" || k.jenis === "dailymotion") {
-    if (hls) { hls.destroy(); hls = null; }
-    let src;
-    if (k.jenis === "youtube") src = (diDiscord ? "/.proxy/youtube" : "https://www.youtube-nocookie.com") + "/embed/" + k.id + "?autoplay=1&rel=0";
-    else if (k.jenis === "twitch") src = (diDiscord ? "/.proxy/twitch" : "https://player.twitch.tv") + "/?parent=" + location.hostname + (k.video ? "&video=" + k.video : "&channel=" + k.channel) + "&autoplay=true";
-    else if (k.jenis === "vimeo") src = (diDiscord ? "/.proxy/vimeo" : "https://player.vimeo.com") + "/video/" + k.id + "?autoplay=1";
-    else src = (diDiscord ? "/.proxy/dailymotion" : "https://www.dailymotion.com") + "/embed/video/" + k.id + "?autoplay=1";
-    layar.innerHTML = "";
-    const f = document.createElement("iframe");
-    f.src = src;
-    f.allow = "autoplay; fullscreen; encrypted-media; picture-in-picture";
-    f.allowFullscreen = true;
-    layar.appendChild(f);
-    el("kontrol").hidden = true;
-    catatan.textContent = "Untuk embed seperti ini yang tersinkron hanya link-nya; play/pause di dalam pemutar tidak bisa dikontrol dari luar, jadi tiap penonton mengatur sendiri di panelnya.";
-    return;
-  }
-  // Video langsung
-  layar.innerHTML = "";
-  const v = document.createElement("video");
-  v.id = "video"; v.controls = false; v.playsInline = true; v.autoplay = true;
-  layar.appendChild(v);
-  el("kontrol").hidden = false;
-  pasangKontrol(v);
-  if (k.ext === "m3u8" && !v.canPlayType("application/vnd.apple.mpegurl")) {
-    if (await muatHlsJs() && window.Hls.isSupported()) {
-      hls = new window.Hls();
-      hls.loadSource(url); hls.attachMedia(v);
-    } else {
-      tampilPesan("Stream HLS (.m3u8) tidak bisa diputar di browser ini. Coba buka Activity dari aplikasi Discord desktop/HP lain ya~");
-      return;
-    }
-  } else {
-    if (k.ext === "mkv" || k.ext === "mpd") {
-      catatan.textContent = "Catatan: format ." + k.ext + " sering tidak didukung browser; kalau layar hitam, itu batas browser-nya, bukan link-nya.";
-    }
-    v.src = url;
-  }
-  v.addEventListener("loadedmetadata", () => {
-    if (posisi > 1) { menerapkanRemote = true; v.currentTime = posisi; setTimeout(() => menerapkanRemote = false, 300); }
-    if (playing) v.play().catch(() => {});
-  }, { once: true });
-  v.addEventListener("error", () => {
-    catatan.textContent = "Video gagal dimuat. Link langsung harus bisa diakses publik dan mengizinkan diputar dari situs lain (CORS); sebagian CDN memblokir itu.";
-  });
-}
-
-function fmt(d) {
-  if (!isFinite(d) || d < 0) d = 0;
-  const m = Math.floor(d / 60), s = Math.floor(d % 60);
-  return m + ":" + String(s).padStart(2, "0");
-}
-
-function pasangKontrol(v) {
-  const btn = el("playpause"), seek = el("seek"), waktu = el("waktu");
-  btn.textContent = "Jeda";
-  btn.onclick = () => { if (v.paused) v.play(); else v.pause(); };
-  seek.oninput = () => {
-    if (isFinite(v.duration) && v.duration > 0) v.currentTime = seek.value / 1000 * v.duration;
-  };
-  v.addEventListener("timeupdate", () => {
-    if (isFinite(v.duration) && v.duration > 0) seek.value = Math.round(v.currentTime / v.duration * 1000);
-    waktu.textContent = fmt(v.currentTime) + " / " + fmt(v.duration);
-  });
-  v.addEventListener("play", () => {
-    btn.textContent = "Jeda";
-    if (sayaHost && !menerapkanRemote) kirim({ type: "play", position: v.currentTime });
-  });
-  v.addEventListener("pause", () => {
-    btn.textContent = "Putar";
-    if (sayaHost && !menerapkanRemote) kirim({ type: "pause", position: v.currentTime });
-  });
-  v.addEventListener("seeked", () => {
-    if (sayaHost && !menerapkanRemote) kirim({ type: "seek", position: v.currentTime });
-  });
-}
-
-function kirim(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
-}
-
-function terapkanState(st) {
-  sayaHost = st.host === st.you;
-  statusEl.textContent = sayaHost ? "Kamu host" : "Mengikuti host";
-  el("link").disabled = !sayaHost;
-  el("putar").disabled = !sayaHost;
-  el("link").placeholder = sayaHost
-    ? "Tempel link video di sini (mp4, m3u8, YouTube, Twitch, …)"
-    : "Host yang memilih video; kamu mengikuti";
-  const anggota = (st.members || []).filter(Boolean);
-  el("penonton").innerHTML = anggota.length
-    ? "<b>Penonton (" + anggota.length + "):</b> " + anggota.map(esc).join(", ")
-    : "";
-  if (!st.url) return;
-  const v = document.getElementById("video");
-  if (st.url !== urlSekarang) {
-    el("link").value = st.url;
-    putarLokal(st.url, st.position || 0, st.playing);
-    return;
-  }
-  if (v) {
-    menerapkanRemote = true;
-    if (Math.abs(v.currentTime - (st.position || 0)) > 2) v.currentTime = st.position || 0;
-    if (st.playing && v.paused) v.play().catch(() => {});
-    if (!st.playing && !v.paused) v.pause();
-    setTimeout(() => menerapkanRemote = false, 300);
-  }
-}
-
-function sambungWs() {
-  const kandidat = diDiscord
-    ? ["wss://" + location.host + "/.proxy/ws", "wss://" + location.host + "/ws"]
-    : [(location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws"];
-  let i = 0;
-  const coba = () => {
-    ws = new WebSocket(kandidat[i]);
-    ws.onopen = () => kirim({ type: "join", instance, name: namaSaya });
-    ws.onmessage = (ev) => {
-      try { const st = JSON.parse(ev.data); if (st.type === "state") terapkanState(st); } catch {}
-    };
-    ws.onclose = () => {
-      if (i < kandidat.length - 1) { i++; coba(); }
-      else { statusEl.textContent = "Koneksi sinkronisasi putus"; setTimeout(sambungWs, 3000); }
-    };
-    ws.onerror = () => { try { ws.close(); } catch {} };
-  };
-  coba();
-}
-
-el("putar").onclick = () => {
-  const url = el("link").value.trim().replace(/^<|>$/g, "");
-  if (!url) return;
-  putarLokal(url, 0, true);
-  if (sayaHost) kirim({ type: "set_url", url });
-};
-el("link").addEventListener("keydown", (e) => { if (e.key === "Enter") el("putar").click(); });
-
-(async () => {
-  if (diDiscord) {
-    try {
-      const mod = await import("/.proxy/cdn/npm/@discord/embedded-app-sdk@2/+esm");
-      const sdk = new mod.DiscordSDK(CLIENT_ID);
-      await sdk.ready();
-      instance = sdk.instanceId || instance;
-    } catch (e) {
-      console.warn("SDK Discord gagal dimuat, lanjut mode biasa:", e);
-    }
-  }
-  sambungWs();
-})();
-</script>
-</body>
-</html>
-"""
-
-
-# ---------- /nonton — nonton bareng di voice (Activity ATHENIA) ----------
-# Semua link yang didukung dibuka sebagai Activity buatan sendiri di voice
-# channel pengguna (panel pemutar + sinkronisasi host). Invite Activity
-# tidak bisa membawa link, jadi link ditempel lagi di panelnya.
-# Layanan berlangganan ber-DRM ditolak.
-
-_HOST_DRM = (
-    "netflix.com", "disneyplus.com", "primevideo.com", "vidio.com",
-    "crunchyroll.com", "max.com", "hbomax.com", "hulu.com",
-    "tv.apple.com", "paramountplus.com", "peacocktv.com",
-)
-
-_PLATFORM_NONTON = (
-    (("youtube.com", "youtu.be"), "YouTube"),
-    (("tiktok.com",), "TikTok"),
-    (("instagram.com",), "Instagram"),
-    (("twitter.com", "x.com"), "Twitter/X"),
-    (("facebook.com", "fb.watch"), "Facebook Watch"),
-    (("twitch.tv",), "Twitch"),
-    (("kick.com",), "Kick"),
-    (("bilibili.com", "b23.tv"), "Bilibili"),
-    (("vimeo.com",), "Vimeo"),
-    (("dailymotion.com", "dai.ly"), "Dailymotion"),
-)
-
-_EKSTENSI_LANGSUNG = (".mp4", ".mkv", ".webm", ".mov", ".m3u8", ".mpd")
-
-
-def _host_cocok(host: str, daftar: tuple[str, ...]) -> bool:
-    return any(host == d or host.endswith("." + d) for d in daftar)
-
-
-def klasifikasi_link_nonton(url: str) -> tuple[str | None, str | None]:
-    """Klasifikasikan link /nonton. Mengembalikan (jenis, label):
-    jenis 'youtube' / 'platform' / 'langsung' / 'drm', atau (None, None)
-    kalau link tidak dikenal / tidak didukung."""
-    try:
-        bagian = urllib.parse.urlparse(url)
-    except Exception:
-        return None, None
-    if bagian.scheme not in ("http", "https") or not bagian.hostname:
-        return None, None
-    host = bagian.hostname.lower()
-    if _host_cocok(host, _HOST_DRM):
-        return "drm", None
-    for daftar_host, label in _PLATFORM_NONTON:
-        if _host_cocok(host, daftar_host):
-            return ("youtube" if label == "YouTube" else "platform"), label
-    # Tautan langsung video/stream (termasuk CDN langsung dan hasil bot
-    # File-to-Link Telegram, yang URL-nya berakhiran ekstensi file).
-    if bagian.path.lower().endswith(_EKSTENSI_LANGSUNG):
-        return "langsung", "Link video langsung"
-    return None, None
-
-
-async def metadata_video(url: str, pakai_cookies: bool = False) -> dict:
-    """Ambil metadata video (judul/thumbnail/durasi/pengunggah) via yt-dlp,
-    sama seperti jalur link di /play. Kegagalan metadata tidak boleh
-    menggagalkan command: kembalikan dict kosong."""
-    import subprocess
-    import sys
-
-    def _jalankan() -> dict:
-        try:
-            perintah = [sys.executable, "-m", "yt_dlp", "--no-playlist",
-                        "--no-warnings", "--dump-single-json"]
-            if pakai_cookies:
-                cookies = _file_cookies_youtube()
-                if cookies:
-                    perintah += ["--cookies", cookies]
-            perintah.append(url)
-            out = subprocess.run(perintah, capture_output=True, text=True,
-                                 timeout=20)
-            if out.returncode != 0 or not (out.stdout or "").strip():
-                return {}
-            data = json.loads(out.stdout)
-            if not isinstance(data, dict):
-                return {}
-            # Playlist/channel: ambil entri pertama kalau ada.
-            entri = data.get("entries")
-            if isinstance(entri, list) and entri and isinstance(entri[0], dict):
-                data = entri[0]
-            return {
-                "judul": (data.get("title") or "").strip(),
-                "thumbnail": (data.get("thumbnail") or "").strip(),
-                "durasi": data.get("duration") or 0,
-                "live": bool(data.get("is_live")),
-                "pengunggah": (data.get("uploader") or data.get("channel") or "").strip(),
-            }
-        except Exception as e:
-            print(f"[nonton] metadata gagal untuk '{url}': {e}")
-            return {}
-
-    return await asyncio.to_thread(_jalankan)
-
-
-@bot.tree.command(name="nonton", description="Nonton bareng di voice channel dari link video (Activity ATHENIA)")
-@app_commands.describe(link="Link YouTube / TikTok / platform publik lain / link video langsung (.mp4, .m3u8, ...)")
-async def nonton(interaction: discord.Interaction, link: str):
-    # Cek voice DULU sebelum defer, pola yang sama seperti /play.
-    if not interaction.user.voice or not interaction.user.voice.channel:
-        await interaction.response.send_message(
-            "Masuk dulu ke voice channel ya, baru kita bisa nonton bareng~ 📺",
-            ephemeral=True,
-        )
-        return
-    link = link.strip().strip("<>")
-    jenis, label = klasifikasi_link_nonton(link)
-    if jenis == "drm":
-        await interaction.response.send_message(
-            "Link itu dari layanan berlangganan ber-DRM, jadi tidak bisa "
-            "diputar lewat bot ya~ Coba link YouTube, TikTok, platform "
-            "publik lain, atau link video langsung (.mp4/.m3u8/dll).",
-            ephemeral=True,
-        )
-        return
-    if jenis is None:
-        await interaction.response.send_message(
-            "Link itu belum kudukung~ Yang bisa: YouTube, TikTok, "
-            "Instagram Reels, Twitter/X, Facebook Watch, Twitch, Kick, "
-            "Bilibili, Vimeo, Dailymotion, atau link video langsung "
-            "berakhiran .mp4/.mkv/.webm/.mov/.m3u8/.mpd.",
-            ephemeral=True,
-        )
-        return
-    await interaction.response.defer()
-    meta = await metadata_video(link, pakai_cookies=(jenis == "youtube"))
-    judul = (meta.get("judul") or f"Video {label}")[:200]
-    baris = [f"[{judul}]({link})"]
-    if meta.get("pengunggah"):
-        baris.append(meta["pengunggah"][:100])
-    durasi = "LIVE" if meta.get("live") else (
-        format_durasi(int(meta["durasi"])) if meta.get("durasi") else ""
-    )
-    baris.append(f"{label} • {durasi}" if durasi else label)
-    baris.append(f"Diminta oleh {interaction.user.name}")
-    embed = discord.Embed(
-        title="📺 Nonton Bareng",
-        description="\n".join(baris),
-        color=discord.Color.from_rgb(255, 255, 255),
-    )
-    thumbnail = meta.get("thumbnail") or ""
-    if thumbnail.startswith("http"):
-        embed.set_thumbnail(url=thumbnail)
-    view = discord.ui.View(timeout=None)
-    # Activity ATHENIA sendiri di voice channel pengguna, untuk semua link
-    # yang didukung. Invite tidak bisa membawa link, jadi link ditempel
-    # lagi di panel Activity (host yang menempel, penonton mengikuti).
-    try:
-        invite = await interaction.user.voice.channel.create_invite(
-            target_type=discord.InviteTarget.embedded_application,
-            target_application_id=ATHENIA_APP_ID,
-            max_age=3600,
-            unique=True,
-        )
-    except Exception as e:
-        print(f"[nonton] gagal buat invite Activity: {type(e).__name__}: {e}")
-        embed.set_footer(
-            text="Activity nonton gagal dibuat (mungkin bot tidak punya "
-                 "izin Create Invite di voice channel ini), jadi link-nya "
-                 "kubuka biasa ya~"
-        )
-        view.add_item(discord.ui.Button(
-            label="Buka link", style=discord.ButtonStyle.link, url=link))
-    else:
-        embed.set_footer(
-            text="Klik Gabung nonton buat masuk panel nonton di voice "
-                 "channel ini, lalu tempel lagi link-nya di panel ya~ "
-                 "Yang pertama masuk jadi host, yang lain mengikuti."
-        )
-        view.add_item(discord.ui.Button(
-            label="Gabung nonton", style=discord.ButtonStyle.link,
-            url=invite.url))
-    await interaction.followup.send(embed=embed, view=view)
 
 
 # ---------- Putar musik dari chat AI (/chat / channel AI) ----------
@@ -4785,549 +4144,32 @@ async def musiccard(
     )
 
 
-# ---------- Ngomong (TTS suara wanita) ----------
-# Suara utama: Microsoft Edge TTS, suara wanita Indonesia
-# id-ID-GadisNeural — di-retune ke gaya anime.
-# RIWAYAT SUARA: Gadis (+40Hz/+8%) sejak 4 Des 2026 demi kefasihan
-# Bahasa Indonesia; sempat diganti ke ja-JP-NanamiNeural (5 Des 2026,
-# "pakai suara anime", "kaya suara Marin Kitagawa") karena Nanami
-# adalah satu-satunya suara anime stock yang legal — TAPI Nanami
-# membaca Bahasa Indonesia dengan aksen Jepang dan kata terpotong.
-# Permintaan user 5 Des 2026 00:38 WIB: "buat bahasa indonesia nya
-# lancar banget tapi kaya suara anime". JALAN TENGAH: kembali ke
-# Gadis (satu-satunya suara perempuan Indonesia di edge-tts, jadi
-# pelafalan 100% lancar) tapi prosodinya didorong jauh ke arah
-# anime — nada lebih tinggi, lebih cepat, lebih ceria. Gaya anime
-# di sini datang dari prosodi, bukan dari suara karakter tertentu:
-# suara Marin Kitagawa adalah hasil kerja voice actress (ada
-# pemiliknya) sehingga TIDAK BOLEH dikloning dan tidak ada layanan
-# voice cloning yang ditambahkan.
-# Prosodi dasar (Gadis "anime"): pitch +50Hz dan rate +12%
-# (naik dari +40Hz/+8%; lebih muda, cerah, dan riang).
-# Catatan: edge-tts hanya menerima pitch dalam Hz (mis. "+50Hz"),
-# bukan persen. Volume menerima persen (mis. "+5%").
-# Intonasi mengikuti tanda baca secara alami karena GadisNeural adalah
-# suara neural — modelnya menaikkan nada di kalimat tanya (?),
-# memberi penekanan di seru (!), menurunkan nada di titik (.), dan
-# jeda di koma (,). Tag SSML seperti <break> TIDAK bisa disisipkan
-# (edge-tts meng-escape semua tag jadi teks biasa), jadi intonasi
-# dijamin lewat teksnya sendiri: _rapikan_teks_tts merapikan tanda
-# baca (tanda seru/tanya berulang diciutkan, baris baru jadi spasi,
-# kalimat terakhir dipastikan diakhiri tanda baca) supaya model
-# mendapat isyarat intonasi yang jelas.
-# Selain itu ada INTONASI BERBASIS EMOSI (lihat _deteksi_emosi_tts
-# dan TTS_EMOSI): emosi teks ditebak dengan heuristik ringan (kata
-# kunci Bahasa Indonesia + tanda baca + huruf kapital + emoji, tanpa
-# API call tambahan supaya /ngomong tetap cepat dan gratis), lalu
-# pitch/rate/volume digeser sesuai emosi — senang: lebih tinggi &
-# lebih cepat; sedih: lebih rendah & lebih pelan; marah: tegas &
-# sedikit lebih cepat; semangat: tinggi & cepat. Deteksi dilakukan
-# pada teks ASLI sebelum _rapikan_teks_tts, karena perapian itu
-# menciutkan "!!!" jadi "!" (isyarat emosi yang kuat akan hilang).
-# edge-tts menghasilkan file MP3 lokal, lalu file itu disajikan lewat
-# server HTTP kecil di bot ini supaya Lavalink bisa memutarnya
-# (Lavalink hanya bisa memutar dari URL). Alamat server diambil dari
-# RAILWAY_PRIVATE_DOMAIN (jaringan privat Railway antar service) atau
-# TTS_BASE_URL kalau diisi manual. Kalau edge-tts gagal (mis. layanan
-# Microsoft tidak terjangkau), fallback ke Google Translate TTS
-# per potong seperti sebelumnya — jadi bot tetap ngomong (fallback ini
-# tidak memakai pemetaan emosi karena suaranya fixed).
-TTS_MAKS_KARAKTER = 500
-TTS_POTONG = 180
-TTS_VOICE = "id-ID-GadisNeural"
-TTS_PITCH = "+50Hz"
-TTS_RATE = "+12%"
-TTS_VOLUME = "+0%"
+# ---------- Server web kecil (/health) ----------
+# /nonton dan /ngomong dihapus 19 Des 2026 atas permintaan Dika, jadi
+# server aiohttp tinggal melayani /health (dan /) di port env PORT
+# (default 8080) supaya domain publik Railway tetap menjawab.
+# Kegagalan membuka port tidak boleh menggagalkan bot.
 
-# Suara utama /ngomong sejak 8 Des 2026: ElevenLabs "Dewi - Indonesian
-# soft and friendly". CATATAN 8 Des 03:06 WIB: Dewi ternyata JUGA
-# library voice — tes langsung via API gagal 402 paid_plan_required,
-# sama seperti Selva. Jadi jalur ElevenLabs saat ini mati di akun Free
-# (voice library tidak boleh dipakai lewat API). Bot tetap mencoba
-# ElevenLabs dulu lalu jatuh ke edge-tts GadisNeural (yang kini
-# diunggah ke tmpfiles supaya node Lavalink remote bisa memutarnya).
-# Kalau akun upgrade ke paket berbayar, Selva/Dewi langsung bisa
-# dipakai lagi. Butuh ELEVENLABS_API_KEY di .env (dibuat di
-# elevenlabs.io -> Settings -> API Keys).
-ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
-ELEVENLABS_VOICE_ID = "VQU5UMjP31Pa3I7cC5Ah"  # Dewi - Indonesian soft and friendly
-ELEVENLABS_MODEL = "eleven_multilingual_v2"
-ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech"
-
-# Pemetaan emosi -> prosodi edge-tts (pitch/rate/volume).
-# "netral" memakai setelan dasar (TTS_PITCH/TTS_RATE/TTS_VOLUME).
-# Nilai dipilih supaya pergeserannya terasa tapi tidak ekstrem:
-# sedih turun sampai +30Hz (masih di atas nada dasar, jadi tidak
-# terdengar seperti suara lain), marah naik sedikit tapi volumenya
-# yang paling keras, semangat yang paling cepat. Pitch emosi dijaga
-# tetap <= +55Hz (batas yang sudah terbukti jalan di produksi).
-TTS_EMOSI = {
-    "senang": {"pitch": "+55Hz", "rate": "+14%", "volume": "+5%"},
-    "sedih": {"pitch": "+30Hz", "rate": "-8%", "volume": "-10%"},
-    "marah": {"pitch": "+45Hz", "rate": "+12%", "volume": "+10%"},
-    "semangat": {"pitch": "+55Hz", "rate": "+16%", "volume": "+5%"},
-    "netral": {"pitch": TTS_PITCH, "rate": TTS_RATE, "volume": TTS_VOLUME},
-}
-
-# Kata kunci emosi (Bahasa Indonesia, dicocokkan per kata).
-# "anjing" ada di marah karena biasa dipakai sebagai makian; kalau
-# dipakai sebagai candaan antar teman, skor senang dari kata lain
-# biasanya tetap menang karena skor dihitung, bukan sekali cocok.
-TTS_EMOSI_KATA = {
-    "senang": [
-        "senang", "bahagia", "gembira", "asyik", "asik", "seru", "hore",
-        "yey", "yeay", "yay", "hebat", "mantap", "keren", "lucu",
-        "gemas", "gemes", "suka", "cinta", "makasih", "terima kasih",
-        "akhirnya", "alhamdulillah", "haha", "hehe", "wkwk", "xixi",
-    ],
-    "sedih": [
-        "sedih", "kecewa", "sakit", "hancur", "nangis", "menangis",
-        "pilu", "galau", "rindu", "kangen", "maaf", "sendiri",
-        "capek", "lelah", "hiks", "huhu", "huhuhu",
-    ],
-    "marah": [
-        "marah", "kesal", "kesel", "benci", "sial", "brengsek",
-        "bodoh", "tolol", "jancok", "bangsat", "sialan", "dasar",
-        "nyebelin", "menyebalkan", "ngeselin", "anjing",
-    ],
-    "semangat": [
-        "semangat", "ayo", "gas", "gaskeun", "letsgo", "pasti bisa",
-        "jangan menyerah", "berjuang",
-    ],
-}
-TTS_EMOSI_EMOJI = {
-    "senang": ["😂", "😁", "😍", "🥰", "😄", "😆", "🤣"],
-    "sedih": ["😢", "😭", "💔", "🥺", "😞"],
-    "marah": ["😡", "🤬", "😤"],
-    "semangat": ["🔥", "💪", "🎉", "✨"],
-}
+async def _halaman_health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
 
 
-def _deteksi_emosi_tts(teks: str) -> str:
-    """Tebak emosi teks untuk intonasi TTS (heuristik ringan, tanpa
-    API call). Mengembalikan salah satu: senang, sedih, marah,
-    semangat, netral. Skor: +2 per kata kunci emosi, +1 per emoji
-    emosi; tanda baca: '!' menambah senang+semangat, '!!!' (2x '!'
-    atau lebih) menambah ekstra, '...' menambah sedih, kata HURUF
-    KAPITAL menambah marah+semangat. Seri dimenangkan sesuai urutan
-    prioritas marah > semangat > senang > sedih."""
-    rendah = teks.lower()
-    skor = {"senang": 0, "sedih": 0, "marah": 0, "semangat": 0}
-    for emosi, kata_list in TTS_EMOSI_KATA.items():
-        for kata in kata_list:
-            if re.search(r"\b" + re.escape(kata) + r"\b", rendah):
-                skor[emosi] += 2
-    for emosi, emoji_list in TTS_EMOSI_EMOJI.items():
-        for emo in emoji_list:
-            if emo in teks:
-                skor[emosi] += 1
-    jumlah_seru = teks.count("!")
-    if jumlah_seru >= 2:
-        skor["senang"] += 2
-        skor["semangat"] += 2
-    elif jumlah_seru == 1:
-        skor["senang"] += 1
-        skor["semangat"] += 1
-    if "..." in teks or "…" in teks:
-        skor["sedih"] += 2
-    if re.search(r"\b[A-Z]{3,}\b", teks):
-        skor["marah"] += 2
-        skor["semangat"] += 1
-    for emosi in ("marah", "semangat", "senang", "sedih"):
-        if skor[emosi] > 0 and skor[emosi] == max(skor.values()):
-            return emosi
-    return "netral"
-TTS_DIR = os.getenv("TTS_DIR", "tts_cache")
-TTS_PORT = int(os.getenv("TTS_PORT", "8080"))
-
-
-def _rapikan_teks_tts(teks: str) -> str:
-    """Rapikan teks supaya model neural mendapat isyarat intonasi
-    yang jelas dari tanda baca: baris baru jadi spasi, spasi ganda
-    diciutkan, tanda seru/tanya berulang diciutkan jadi satu
-    (supaya tidak over-ekspresif), dan kalimat terakhir dipastikan
-    diakhiri tanda baca (., !, ?, ... atau …) supaya nadanya turun
-    dengan benar di akhir."""
-    teks = re.sub(r"\s+", " ", teks.replace("\n", " ")).strip()
-    teks = re.sub(r"!{2,}", "!", teks)
-    teks = re.sub(r"\?{2,}", "?", teks)
-    if teks and teks[-1] not in ".!?…":
-        teks += "."
-    return teks
-
-
-def _tts_base_url() -> str:
-    base = os.getenv("TTS_BASE_URL")
-    if base:
-        return base.rstrip("/")
-    domain = os.getenv("RAILWAY_PRIVATE_DOMAIN")
-    if domain:
-        return f"http://{domain}:{TTS_PORT}"
-    return f"http://127.0.0.1:{TTS_PORT}"
-
-
-def _hapus_file_tts(path: str | None):
-    if not path:
-        return
+async def _jalankan_server_web():
     try:
-        if os.path.isfile(path):
-            os.remove(path)
-    except Exception as e:
-        print(f"[tts] gagal hapus {path}: {e}")
-
-
-async def _jalankan_server_tts():
-    """Server HTTP bot: file TTS untuk Lavalink + halaman Activity nonton
-    (/, /health, /ws). Satu app aiohttp, bind port Activity (env PORT,
-    default 8080) dan port TTS bila berbeda. Kegagalan membuka port tidak
-    boleh menggagalkan bot: error dicatat, bot tetap jalan."""
-    try:
-        os.makedirs(TTS_DIR, exist_ok=True)
         app = web.Application()
-        _tambah_route_activity(app)
-        app.router.add_static("/tts/", TTS_DIR, show_index=False)
+        app.router.add_get("/", _halaman_health)
+        app.router.add_get("/health", _halaman_health)
         runner = web.AppRunner(app)
         await runner.setup()
-        port_terbuka = []
-        for port in dict.fromkeys((ACTIVITY_PORT, TTS_PORT)):
-            try:
-                site = web.TCPSite(runner, "0.0.0.0", port)
-                await site.start()
-                port_terbuka.append(port)
-            except Exception as e:
-                print(f"[web] gagal membuka port {port}: {type(e).__name__}: {e}")
-        if port_terbuka:
-            print(f"[web] server Activity + TTS jalan di port {port_terbuka} "
-                  f"(TTS base {_tts_base_url()})")
-        else:
-            print("[web] server web gagal jalan; bot tetap lanjut tanpa Activity")
+        port = int(os.getenv("PORT", "8080"))
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        print(f"[web] server health jalan di port {port}")
     except Exception as e:
-        print(f"[web] server web gagal jalan: {type(e).__name__}: {e}; "
+        print(f"[web] server health gagal jalan: {type(e).__name__}: {e}; "
               "bot tetap lanjut")
 
 
-@tasks.loop(minutes=5)
-async def _bersihkan_tts():
-    """Hapus file TTS yang sudah berumur >10 menit (pengaman kalau ada
-    file yang tidak terhapus saat track selesai)."""
-    try:
-        kini = time.time()
-        for nama in os.listdir(TTS_DIR):
-            path = os.path.join(TTS_DIR, nama)
-            if os.path.isfile(path) and kini - os.path.getmtime(path) > 600:
-                os.remove(path)
-    except Exception as e:
-        print(f"[tts] gagal bersih-bersih: {e}")
-
-
-async def _sintesis_elevenlabs(teks: str, path: str) -> bool:
-    """Sintesis teks lewat ElevenLabs (suara Dewi). Simpan MP3 ke path.
-    Kembalikan True kalau berhasil; False kalau tanpa key, kuota habis,
-    atau API error — pemanggil lanjut ke fallback."""
-    if not ELEVENLABS_API_KEY:
-        return False
-    try:
-        async with aiohttp.ClientSession() as sesi:
-            async with sesi.post(
-                f"{ELEVENLABS_TTS_URL}/{ELEVENLABS_VOICE_ID}",
-                headers={
-                    "xi-api-key": ELEVENLABS_API_KEY,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": teks,
-                    "model_id": ELEVENLABS_MODEL,
-                    "output_format": "mp3_44100_128",
-                },
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                if resp.status != 200:
-                    print(f"[ngomong] ElevenLabs gagal: HTTP {resp.status}")
-                    return False
-                data = await resp.read()
-        if not data:
-            return False
-        with open(path, "wb") as f:
-            f.write(data)
-        return True
-    except Exception as e:
-        print(f"[ngomong] ElevenLabs gagal: {e}")
-        return False
-
-
-async def _unggah_tmpfiles(path: str) -> str | None:
-    """Unggah MP3 ke tmpfiles.org (terhapus otomatis setelah 60 menit)
-    supaya node Lavalink remote bisa mengunduhnya. Kembalikan URL
-    download langsung, atau None kalau gagal."""
-    try:
-        with open(path, "rb") as f:
-            isi = f.read()
-        form = aiohttp.FormData()
-        form.add_field("file", isi, filename=os.path.basename(path),
-                       content_type="audio/mpeg")
-        async with aiohttp.ClientSession() as sesi:
-            async with sesi.post(
-                "https://tmpfiles.org/api/v1/upload",
-                data=form,
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                if resp.status != 200:
-                    print(f"[ngomong] tmpfiles gagal: HTTP {resp.status}")
-                    return None
-                hasil = await resp.json()
-        url = (hasil.get("data") or {}).get("url")
-        if not url:
-            return None
-        # URL halaman -> URL download langsung.
-        return url.replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
-    except Exception as e:
-        print(f"[ngomong] tmpfiles gagal: {e}")
-        return None
-
-
-async def _buat_track_tts(teks: str, requester_id: int, requester_name: str = "") -> list:
-    """Buat track TTS untuk teks. Urutan coba: ElevenLabs (Selva) dulu,
-    kalau gagal / tanpa key lanjut edge-tts (GadisNeural), terakhir
-    fallback ke Google Translate TTS per potong. Emosi ditebak dari
-    teks ASLI (sebelum dirapikan) lalu prosodi edge-tts digeser sesuai
-    emosi (lihat TTS_EMOSI); jalur ElevenLabs membaca emosi dari tanda
-    baca teksnya sendiri (tidak ada pitch/rate seperti edge-tts)."""
-    emosi = _deteksi_emosi_tts(teks)
-    prosodi = TTS_EMOSI[emosi]
-    # Jalur utama: ElevenLabs (saat ini mati di akun Free — Selva dan
-    # Dewi sama-sama library voice, 402 paid_plan_required). File MP3
-    # diunggah sementara ke tmpfiles.org (hapus otomatis 60 menit)
-    # karena node Lavalink remote tidak bisa menjangkau server TTS
-    # lokal di HP — ini yang selama ini membuat /ngomong jatuh ke
-    # suara Google yang robot.
-    if ELEVENLABS_API_KEY:
-        nama_file = f"{uuid.uuid4().hex}.mp3"
-        path = os.path.join(TTS_DIR, nama_file)
-        try:
-            os.makedirs(TTS_DIR, exist_ok=True)
-            if await _sintesis_elevenlabs(_rapikan_teks_tts(teks), path):
-                url_publik = await _unggah_tmpfiles(path)
-                if url_publik:
-                    daftar, _ = await cari_track(url_publik)
-                    if daftar:
-                        t = daftar[0]
-                        isi_extras(
-                            t,
-                            requester_id=requester_id,
-                            requester_name=requester_name,
-                            judul=f"🔊 Ngomong: {teks[:60]}",
-                            artis="ATHENIA (TTS)",
-                            sumber="tts",
-                            is_tts=True,
-                        )
-                        t.extras.tts_file = path
-                        return [t]
-                    print("[ngomong] Lavalink tidak bisa memuat file TTS ElevenLabs, lanjut fallback")
-            _hapus_file_tts(path)
-        except Exception as e:
-            print(f"[ngomong] ElevenLabs gagal: {e}")
-            _hapus_file_tts(path)
-    if EDGE_TTS_OK:
-        nama_file = f"{uuid.uuid4().hex}.mp3"
-        path = os.path.join(TTS_DIR, nama_file)
-        try:
-            os.makedirs(TTS_DIR, exist_ok=True)
-            await edge_tts.Communicate(
-                _rapikan_teks_tts(teks), TTS_VOICE,
-                pitch=prosodi["pitch"], rate=prosodi["rate"],
-                volume=prosodi["volume"],
-            ).save(path)
-            print(
-                f"[ngomong] emosi: {emosi} "
-                f"(pitch {prosodi['pitch']}, rate {prosodi['rate']}, "
-                f"volume {prosodi['volume']})"
-            )
-            # Node Lavalink remote tidak bisa menjangkau server TTS
-            # lokal di HP — unggah MP3 ke tmpfiles.org (hapus otomatis
-            # 60 menit), sama seperti jalur ElevenLabs. Kalau unggah
-            # gagal, coba URL lokal sebagai usaha terakhir.
-            url_publik = await _unggah_tmpfiles(path)
-            url = url_publik or f"{_tts_base_url()}/tts/{nama_file}"
-            daftar, _ = await cari_track(url)
-            if daftar:
-                t = daftar[0]
-                isi_extras(
-                    t,
-                    requester_id=requester_id,
-                    requester_name=requester_name,
-                    judul=f"🔊 Ngomong: {teks[:60]}",
-                    artis="ATHENIA (TTS)",
-                    sumber="tts",
-                    is_tts=True,
-                )
-                t.extras.tts_file = path
-                return [t]
-            print("[ngomong] Lavalink tidak bisa memuat file TTS, fallback ke Google")
-            _hapus_file_tts(path)
-        except Exception as e:
-            print(f"[ngomong] edge-tts gagal: {e}")
-            _hapus_file_tts(path)
-    # Fallback: Google Translate TTS per potong.
-    tracks = []
-    for pot in _bagi_teks_tts(_rapikan_teks_tts(teks)):
-        try:
-            daftar, _ = await cari_track(_url_tts(pot))
-        except Exception:
-            continue
-        if not daftar:
-            continue
-        t = daftar[0]
-        isi_extras(
-            t,
-            requester_id=requester_id,
-            requester_name=requester_name,
-            judul=f"🔊 Ngomong: {pot[:60]}",
-            artis="ATHENIA (TTS)",
-            sumber="tts",
-            is_tts=True,
-        )
-        tracks.append(t)
-    return tracks
-
-
-def _url_tts(teks: str) -> str:
-    q = urllib.parse.quote_plus(teks)
-    return f"https://translate.google.com/translate_tts?ie=UTF-8&tl=id&client=tw-ob&q={q}"
-
-
-def _bagi_teks_tts(teks: str, maks: int = TTS_POTONG) -> list[str]:
-    """Bagi teks jadi potongan <= maks karakter, di batas kalimat/kata."""
-    kalimat = re.split(r"(?<=[.!?])\s+", teks.strip())
-    potongan: list[str] = []
-    kini = ""
-
-    def _tambah_kata(kata: str):
-        nonlocal kini
-        # Kata yang lebih panjang dari batas dipotong paksa.
-        while len(kata) > maks:
-            potongan.append(kata[:maks])
-            kata = kata[maks:]
-        coba = (kini + " " + kata).strip()
-        if len(coba) <= maks:
-            kini = coba
-        else:
-            if kini:
-                potongan.append(kini)
-            kini = kata
-
-    for k in kalimat:
-        if not k:
-            continue
-        if len(k) > maks:
-            if kini:
-                potongan.append(kini)
-                kini = ""
-            for kata in k.split():
-                _tambah_kata(kata)
-            continue
-        coba = (kini + " " + k).strip()
-        if len(coba) <= maks:
-            kini = coba
-        else:
-            if kini:
-                potongan.append(kini)
-            kini = k
-    if kini:
-        potongan.append(kini)
-    return potongan
-
-
-async def _keluar_setelah_tts(guild: discord.Guild):
-    """Keluar dari voice setelah /ngomong selesai — hanya kalau bot
-    memang join khusus untuk TTS (tidak ada musik yang dimainkan).
-    Menunggu sampai tidak ada suara/antrean selama 3 detik berturut
-    turut, supaya jeda antar potongan tidak dikira selesai."""
-    state = get_state(guild.id)
-    diam = 0
-    for _ in range(180):  # maks. 3 menit menunggu
-        await asyncio.sleep(1)
-        if not state.tts_saja:
-            return
-        player = get_player(guild)
-        if not player or not player.connected:
-            return
-        if (
-            state.tts_dimainkan
-            and not player.playing
-            and not player.paused
-            and len(player.queue) == 0
-        ):
-            diam += 1
-            if diam >= 3:
-                try:
-                    await player.disconnect()
-                except Exception as e:
-                    print(f"[ngomong] gagal disconnect setelah TTS: {e}")
-                state.tts_saja = False
-                state.tts_dimainkan = False
-                return
-        else:
-            diam = 0
-
-
-@bot.tree.command(name="ngomong", description="Bot ngomong di voice channel (suara wanita, dari teks yang kamu ketik)")
-@app_commands.describe(teks="Teks yang dibacakan bot (maks. 500 karakter)")
-async def ngomong(interaction: discord.Interaction, teks: str):
-    teks = " ".join(teks.split())
-    if not teks:
-        await interaction.response.send_message(
-            "Teksnya tidak boleh kosong ya~", ephemeral=True
-        )
-        return
-    if len(teks) > TTS_MAKS_KARAKTER:
-        await interaction.response.send_message(
-            f"Teksnya maksimal {TTS_MAKS_KARAKTER} karakter ya~ (punyamu {len(teks)})",
-            ephemeral=True,
-        )
-        return
-    if not interaction.user.voice or not interaction.user.voice.channel:
-        await interaction.response.send_message(
-            "Masuk dulu ke voice channel ya, baru aku bisa ikut ngomong~ 🎤",
-            ephemeral=True,
-        )
-        return
-    await interaction.response.defer()
-    if not wavelink.Pool.nodes:
-        await interaction.followup.send(
-            "⏳ Lavalink belum terhubung — tunggu beberapa detik lalu coba lagi ya~",
-            ephemeral=True,
-        )
-        return
-    player = await pastikan_player(interaction)
-    if not player:
-        return
-    state = get_state(interaction.guild_id)
-    # Kalau lagi tidak ada musik, bot join khusus untuk ngomong dan
-    # keluar sendiri setelah selesai.
-    tts_saja = not (player.playing or player.paused or len(player.queue) > 0)
-    state.tts_saja = tts_saja
-    state.tts_dimainkan = False
-    tracks = await _buat_track_tts(teks, interaction.user.id, requester_name=interaction.user.name)
-    if not tracks:
-        await interaction.followup.send("⚠️ Gagal membuat suara, coba lagi ya~")
-        return
-    if player.playing or player.paused:
-        # Lagu sedang jalan: ngomong setelah lagu ini selesai.
-        for i, t in enumerate(tracks):
-            player.queue.put_at(i, t)
-        await interaction.followup.send(
-            f"🔊 Oke, aku ngomong setelah lagu ini selesai: \"{teks[:100]}\""
-        )
-    else:
-        await player.play(tracks[0])
-        for i, t in enumerate(tracks[1:]):
-            player.queue.put_at(i, t)
-        await interaction.followup.send(f"🔊 \"{teks[:100]}\"")
-    if tts_saja:
-        asyncio.create_task(_keluar_setelah_tts(interaction.guild))
-
-
-# ---------- Playlist: nama custom, lagu bisa ditumpuk ----------
 playlist_group = app_commands.Group(
     name="playlist", description="Kelola playlist musik (nama bebas, lagu bisa ditumpuk)"
 )
