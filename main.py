@@ -1471,6 +1471,15 @@ def node_prioritas():
     return None
 
 
+def _cls_player_node(node):
+    """Factory cls untuk channel.connect: discord.py memanggil
+    cls(client, channel) dan tidak menerima nodes=, jadi node
+    prioritas diteruskan lewat konstruktor wavelink.Player."""
+    def buat(client, channel):
+        return wavelink.Player(client, channel, nodes=[node])
+    return buat
+
+
 _percobaan_node: dict[str, float] = {}
 
 
@@ -1932,7 +1941,7 @@ async def pastikan_player(interaction: discord.Interaction) -> wavelink.Player |
     for percobaan in (1, 2):
         try:
             player = await asyncio.wait_for(
-                channel.connect(cls=wavelink.Player, nodes=[node_prioritas()]), timeout=30
+                channel.connect(cls=_cls_player_node(node_prioritas())), timeout=30
             )
             break
         except Exception as e:
@@ -2981,7 +2990,7 @@ async def pastikan_player_suara(guild: discord.Guild,
     for percobaan in (1, 2):
         try:
             player = await asyncio.wait_for(
-                voice_channel.connect(cls=wavelink.Player, nodes=[node_prioritas()]), timeout=30
+                voice_channel.connect(cls=_cls_player_node(node_prioritas())), timeout=30
             )
             break
         except Exception as e:
