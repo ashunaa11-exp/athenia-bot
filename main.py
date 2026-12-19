@@ -25,8 +25,6 @@
 #   /volume <0-100> - atur volume (berlaku langsung, juga saat lagu jalan)
 #   /8d /slowed /bassboost /nightcore /vaporwave /karaoke /tremolo
 #        - efek audio (toggle)   /efek - lihat efek aktif
-#   /seek <waktu> - lompat ke posisi lagu (mis. 1:30 atau 90)
-#   /loop [lagu|antrean|mati] - ulangi lagu/antrean   /shuffle - acak antrean
 #   /mode247 - bot tetap di voice channel (24/7)
 #   Panel "Sedang Diputar" punya tombol TEKS seperti referensi pengguna
 #   (bot Hadeh): baris atas Previous, Pause, Skip, Stop; baris bawah
@@ -2948,107 +2946,6 @@ async def efek_tremolo(interaction: discord.Interaction):
     await toggle_efek(interaction, "tremolo")
 
 
-def _parse_waktu_seek(teks: str) -> int | None:
-    """Ubah "90", "1:30", atau "1:02:03" jadi detik. None kalau tidak valid."""
-    bagian = teks.strip().split(":")
-    if not 1 <= len(bagian) <= 3:
-        return None
-    try:
-        angka = [int(b) for b in bagian]
-    except ValueError:
-        return None
-    if any(a < 0 for a in angka):
-        return None
-    if len(angka) > 1 and any(a >= 60 for a in angka[1:]):
-        return None
-    detik = 0
-    for a in angka:
-        detik = detik * 60 + a
-    return detik
-
-
-@bot.tree.command(name="seek", description="Lompat ke posisi tertentu di lagu yang sedang diputar")
-@app_commands.describe(waktu="Posisi tujuan, mis. 1:30 atau 90 (detik)")
-async def seek_cmd(interaction: discord.Interaction, waktu: str):
-    player = get_player(interaction.guild)
-    if not player or not player.current or not (player.playing or player.paused):
-        await interaction.response.send_message(
-            "Tidak ada lagu yang sedang diputar~", ephemeral=True
-        )
-        return
-    if getattr(player.current, "is_stream", False):
-        await interaction.response.send_message(
-            "Lagu siaran langsung tidak bisa di-seek ya~", ephemeral=True
-        )
-        return
-    detik = _parse_waktu_seek(waktu)
-    if detik is None:
-        await interaction.response.send_message(
-            "Format waktunya tidak kebaca — contoh: `/seek 1:30` atau `/seek 90` ya~",
-            ephemeral=True,
-        )
-        return
-    durasi = (player.current.length or 0) // 1000
-    if durasi and detik >= durasi:
-        await interaction.response.send_message(
-            f"Lagu ini durasinya {format_durasi(durasi)} — seek harus sebelum itu ya~",
-            ephemeral=True,
-        )
-        return
-    await player.seek(detik * 1000)
-    await interaction.response.send_message(
-        f"⏩ Lompat ke **{format_durasi(detik)}**~"
-    )
-
-
-@bot.tree.command(name="loop", description="Ulangi lagu ini / seluruh antrean / matikan loop")
-@app_commands.describe(mode="lagu, antrean, atau mati (kosongkan untuk berganti berurutan)")
-@app_commands.choices(mode=[
-    app_commands.Choice(name="Lagu ini", value="lagu"),
-    app_commands.Choice(name="Seluruh antrean", value="antrean"),
-    app_commands.Choice(name="Mati", value="mati"),
-])
-async def loop_cmd(interaction: discord.Interaction, mode: app_commands.Choice[str] | None = None):
-    player = get_player(interaction.guild)
-    if not player or not player.connected:
-        await interaction.response.send_message(
-            "Aku tidak sedang di voice channel — putar lagu dulu dengan /play ya~",
-            ephemeral=True,
-        )
-        return
-    if mode is None:
-        player.queue.mode = MODE_LOOP_BERIKUTNYA[player.queue.mode]
-    else:
-        player.queue.mode = {
-            "lagu": wavelink.QueueMode.loop,
-            "antrean": wavelink.QueueMode.loop_all,
-            "mati": wavelink.QueueMode.normal,
-        }[mode.value]
-    await interaction.response.send_message(
-        f"🔁 Loop: **{TEKS_MODE_LOOP[player.queue.mode]}**~"
-    )
-
-
-@bot.tree.command(name="shuffle", description="Acak urutan lagu di antrean")
-async def shuffle_cmd(interaction: discord.Interaction):
-    player = get_player(interaction.guild)
-    if not player or not player.connected:
-        await interaction.response.send_message(
-            "Aku tidak sedang di voice channel — putar lagu dulu dengan /play ya~",
-            ephemeral=True,
-        )
-        return
-    if len(player.queue) < 2:
-        await interaction.response.send_message(
-            "Antreannya kurang dari 2 lagu, tidak ada yang diacak~", ephemeral=True
-        )
-        return
-    player.queue.shuffle()
-    await interaction.response.send_message(
-        f"🔀 Antrean diacak ({len(player.queue)} lagu)~"
-    )
-
-
 @bot.tree.command(name="mode247", description="Mode 24/7: bot tetap di voice channel walau antrean habis")
 async def mode247_cmd(interaction: discord.Interaction):
     state = get_state(interaction.guild_id)
@@ -3138,9 +3035,6 @@ def embed_bantuan() -> discord.Embed:
             "🎵 `/nowplaying` — Info lagu yang sedang diputar\n"
             "🏆 `/leaderboard` — Leaderboard global: siapa yang paling lama memutar musik\n"
             "🔊 `/volume <0-100>` — Atur volume\n"
-            "⏩ `/seek <waktu>` — Lompat ke posisi lagu (mis. 1:30)\n"
-            "🔁 `/loop [lagu|antrean|mati]` — Ulangi lagu / antrean\n"
-            "🔀 `/shuffle` — Acak urutan antrean\n"
             "🕐 `/mode247` — Bot tetap di voice channel (24/7)\n"
             "🎧 `/8d` • `/slowed` • `/bassboost` • `/nightcore` • `/vaporwave` • `/karaoke` • `/tremolo` — Nyalakan/matikan efek audio\n"
             "🎧 `/efek` — Lihat efek audio yang sedang aktif\n"
