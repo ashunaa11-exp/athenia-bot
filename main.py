@@ -433,6 +433,12 @@ class GuildState:
     autoplay_gagal: int = 0
     # True kalau /stop baru ditekan (supaya autoplay tidak jalan setelah /stop).
     stop_ditekan: bool = False
+    # Saat failover node, track bisa sempat "start" di node yang error
+    # 500; embed Now Playing ditahan sampai lagu benar-benar jalan di
+    # node pengganti, supaya tidak muncul kartu untuk play yang gagal.
+    tahan_now_playing_sampai: float = 0.0
+    now_playing_track_id: int = 0
+    now_playing_waktu: float = 0.0
 
 
 guilds: dict[int, GuildState] = {}
@@ -1170,7 +1176,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             # Playlist YouTube: muat seluruh playlist lewat Lavalink.
             if _id_playlist_youtube(query):
                 try:
-                    hasil = await wavelink.Playable.search(query, node=node_prioritas())
+                    hasil = await _search_failover(query)
                     daftar = _ke_daftar(hasil)
                     if daftar:
                         nama_pl = (
@@ -1188,8 +1194,8 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             # 1. Muat video yang persis lewat YouTube Music.
             if vid:
                 try:
-                    hasil = await wavelink.Playable.search(
-                        f"https://music.youtube.com/watch?v={vid}", node=node_prioritas()
+                    hasil = await _search_failover(
+                        f"https://music.youtube.com/watch?v={vid}"
                     )
                     daftar = _ke_daftar(hasil)
                     if daftar and vid in (daftar[0].uri or ""):
@@ -1209,7 +1215,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             #    mengandung ID video yang diminta.
             if vid:
                 try:
-                    hasil = await wavelink.Playable.search(query, node=node_prioritas())
+                    hasil = await _search_failover(query)
                     daftar = _ke_daftar(hasil)
                     if daftar and vid in (daftar[0].uri or ""):
                         t = daftar[0]
@@ -1225,7 +1231,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             stream = await stream_url_youtube(query)
             if stream:
                 try:
-                    hasil = await wavelink.Playable.search(stream, node=node_prioritas())
+                    hasil = await _search_failover(stream)
                     daftar = _ke_daftar(hasil)
                     if daftar:
                         t = daftar[0]
@@ -1246,8 +1252,8 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             q = info["judul_lengkap"] if info else None
             if q:
                 try:
-                    hasil = await wavelink.Playable.search(
-                        q, source=wavelink.TrackSource.YouTubeMusic, node=node_prioritas()
+                    hasil = await _search_failover(
+                        q, source=wavelink.TrackSource.YouTubeMusic
                     )
                     daftar = _ke_daftar(hasil)
                     if daftar:
@@ -1268,7 +1274,7 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
             # hanya kalau hasilnya memang video yang diminta (URI
             # mengandung ID videonya) — kalau tidak, gagal saja.
             try:
-                hasil = await wavelink.Playable.search(query, node=node_prioritas())
+                hasil = await _search_failover(query)
             except Exception as e:
                 print(f"[lavalink] URL mentah gagal untuk '{query}': {e}")
                 return [], None
@@ -1282,11 +1288,11 @@ async def cari_track(query: str) -> tuple[list[wavelink.Playable], str | None]:
                 return [], None
             return daftar, None
         if URL_RE.match(query):
-            hasil = await wavelink.Playable.search(query, node=node_prioritas())
+            hasil = await _search_failover(query)
         else:
             # Sumber utama: YouTube Music.
-            hasil = await wavelink.Playable.search(
-                query, source=wavelink.TrackSource.YouTubeMusic, node=node_prioritas()
+            hasil = await _search_failover(
+                query, source=wavelink.TrackSource.YouTubeMusic
             )
         return _ke_daftar(hasil), None
     except Exception as e:
@@ -1487,31 +1493,76 @@ async def setup_hook():
 bot.setup_hook = setup_hook
 
 
-def _node_sehat(node) -> bool:
-    """Node dianggap sehat hanya kalau statusnya CONNECTED *dan* websocket
-    di bawahnya benar-benar masih tersambung. Status saja tidak cukup:
-    setelah Lavalink restart, node bisa tetap tercatat CONNECTED sementara
-    soketnya sudah mati (terbukti 11 Des & 12 Des 04:07 — bot tidak pernah
-    reconnect sendiri meski jaga_node jalan, karena cek lama hanya melihat
-    status enum)."""
-    if node.status is not wavelink.NodeStatus.CONNECTED:
+# Node yang mengembalikan error (mis. 500 saat update player, seperti
+# TriniumHost 20 Des 2026 02:36) ditandai
+# buruk sementara: websocket-nya bisa tetap tersambung, tapi node itu
+# dilewati untuk pencarian/connect/play sampai batas waktunya lewat.
+_node_buruk_sampai: dict[str, float] = {}
+BATAS_NODE_BURUK_DETIK = 300
+
+
+def _node_tersambung(node) -> bool:
+    """Websocket node benar-benar tersambung (tanpa cek tanda buruk)."""
+    if node is None or node.status is not wavelink.NodeStatus.CONNECTED:
         return False
     ws = getattr(node, "_websocket", None)
     return ws is not None and ws.is_connected()
 
 
-def node_prioritas():
-    """Node sehat berprioritas tertinggi menurut DAFTAR_NODE_LAVALINK.
+def _tandai_node_buruk(node, alasan: object = "") -> None:
+    identifier = getattr(node, "identifier", None)
+    if not identifier:
+        return
+    _node_buruk_sampai[identifier] = time.monotonic() + BATAS_NODE_BURUK_DETIK
+    print(
+        f"[lavalink] node {identifier} ditandai buruk "
+        f"{BATAS_NODE_BURUK_DETIK} detik: {alasan}"
+    )
 
-    wavelink Pool.get_node() memilih node CONNECTED dengan player
-    paling sedikit, bukan prioritas kita, jadi pemilihan untuk play
-    dan pencarian dilakukan sendiri di sini. Mengembalikan None
-    kalau tidak ada node sehat."""
+
+def _node_sehat(node) -> bool:
+    """Node sehat = websocket tersambung DAN tidak sedang ditandai buruk
+    karena error 500/gagal update player. Status saja tidak cukup:
+    setelah Lavalink restart, node bisa tetap tercatat CONNECTED sementara
+    soketnya sudah mati (terbukti 11 Des & 12 Des 04:07)."""
+    if not _node_tersambung(node):
+        return False
+    sampai = _node_buruk_sampai.get(getattr(node, "identifier", ""), 0.0)
+    return time.monotonic() >= sampai
+
+
+def daftar_node_sehat() -> list:
+    """Semua node sehat menurut urutan prioritas DAFTAR_NODE_LAVALINK."""
+    hasil = []
     for identifier, _uri, _password in DAFTAR_NODE_LAVALINK:
         node = wavelink.Pool.nodes.get(identifier)
         if node is not None and _node_sehat(node):
-            return node
-    return None
+            hasil.append(node)
+    return hasil
+
+
+def node_prioritas():
+    """Node sehat berprioritas tertinggi, atau None kalau tidak ada."""
+    sehat = daftar_node_sehat()
+    return sehat[0] if sehat else None
+
+
+async def _search_failover(query: str, source=None):
+    """Cari lagu mencoba node sehat satu per satu menurut prioritas.
+
+    Node yang error (mis. mengembalikan 500) ditandai buruk lalu
+    pencarian dilanjutkan ke node berikut, bukan
+    langsung gagal. Mengembalikan [] kalau semua node gagal."""
+    for node in daftar_node_sehat():
+        try:
+            if source is not None:
+                return await wavelink.Playable.search(
+                    query, source=source, node=node
+                )
+            return await wavelink.Playable.search(query, node=node)
+        except Exception as e:
+            _tandai_node_buruk(node, f"gagal cari: {e}")
+    return []
 
 
 def _cls_player_node(node):
@@ -1530,7 +1581,9 @@ async def _hubungkan_satu_node(identifier: str, uri: str, password: str) -> bool
     """Hubungkan satu node; kegagalannya tidak menggagalkan node lain."""
     lama = wavelink.Pool.nodes.get(identifier)
     if lama is not None:
-        if _node_sehat(lama):
+        if _node_tersambung(lama):
+            # Tersambung tapi ditandai buruk: biarkan, tanda buruknya
+            # kedaluwarsa sendiri; menutupnya akan memutus player lain.
             return True
         try:
             await lama.close(eject=True)
@@ -1576,7 +1629,7 @@ async def hubungkan_node(paksa: bool = False) -> bool:
     tugas = []
     for identifier, uri, password in DAFTAR_NODE_LAVALINK:
         node = wavelink.Pool.nodes.get(identifier)
-        if node is not None and _node_sehat(node):
+        if node is not None and _node_tersambung(node):
             continue
         terakhir = _percobaan_node.get(identifier, 0.0)
         if not paksa and ada_sehat and sekarang - terakhir < 120:
@@ -1604,7 +1657,7 @@ async def jaga_node():
     mati karena satu percobaan gagal."""
     global _node_tidak_sehat_sejak
     try:
-        if node_prioritas() is not None:
+        if any(_node_tersambung(n) for n in wavelink.Pool.nodes.values()):
             _node_tidak_sehat_sejak = None
             await hubungkan_node()
             return
@@ -1724,6 +1777,11 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
         return
     info = info_track(payload.track)
     state = get_state(player.guild.id)
+    if time.monotonic() < state.tahan_now_playing_sampai:
+        # Start dari node yang sedang failover (error 500): jangan kirim
+        # embed/leaderboard untuk pemutaran yang belum tentu jalan.
+        print(f"[track] start ditahan selama failover guild={player.guild.id}")
+        return
     print(
         f"[track] start guild={player.guild.id} judul={info['judul']} "
         f"channel_teks={getattr(state.channel_teks, 'id', None)} "
@@ -1741,6 +1799,18 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
     # lanjut dari antrean tanpa /play baru), pakai channel terakhir yang
     # berhasil dikirimi embed. Kalau dua-duanya tidak ada, catat di log
     # supaya kelihatan — sebelumnya kasus ini diam saja tanpa jejak.
+    if (
+        state.now_playing_track_id == id(payload.track)
+        and time.monotonic() - state.now_playing_waktu < 20
+    ):
+        # Embed lagu yang sama baru saja terkirim (retry failover):
+        # jangan kirim kartu kedua.
+        await atur_status_voice(
+            player,
+            (f"♪ {info['judul']} - {info['artis']}" if info["artis"]
+             else f"♪ {info['judul']}")[:500],
+        )
+        return
     ch_tujuan = state.channel_teks or state.channel_teks_ok
     if ch_tujuan is None:
         print(f"[nowplaying] tidak ada channel tujuan guild={player.guild.id} — embed dilewati")
@@ -1759,6 +1829,8 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
                 view=buat_panel_musik(player.guild.id, player),
             )
             state.channel_teks_ok = ch
+            state.now_playing_track_id = id(payload.track)
+            state.now_playing_waktu = time.monotonic()
             print(f"[nowplaying] embed dikirim guild={player.guild.id} channel={ch.id}")
         except Exception as e:
             print(
@@ -1776,6 +1848,8 @@ async def on_wavelink_track_start(payload: wavelink.TrackStartEventPayload):
                         embed=embed_sekarang(payload.track, player, player.guild.id),
                         view=buat_panel_musik(player.guild.id, player),
                     )
+                    state.now_playing_track_id = id(payload.track)
+                    state.now_playing_waktu = time.monotonic()
                     print(f"[nowplaying] embed dikirim ke channel fallback {state.channel_teks_ok.id}")
                 except Exception as e2:
                     print(f"[nowplaying] gagal kirim embed fallback: {e2}")
@@ -1908,7 +1982,13 @@ async def _autoplay_lanjut(
     state.autoplay_gagal = 0
     player_baru.queue.put(pilihan)
     pertama = player_baru.queue.get()
-    await player_baru.play(pertama)
+    try:
+        await player_baru.play(pertama)
+    except Exception as e:
+        if isinstance(e, wavelink.LavalinkException):
+            _tandai_node_buruk(getattr(player_baru, "node", None), e)
+        print(f"[autoplay] gagal mulai: {e}")
+        return
     if state.channel_teks:
         try:
             await state.channel_teks.send(
@@ -1970,6 +2050,42 @@ async def _peringatkan_channel_teks(interaction: discord.Interaction) -> None:
         pass
 
 
+async def _sambung_player(channel, state: GuildState):
+    """Connect ke voice mencoba node sehat satu per satu menurut prioritas.
+
+    Node yang gagal connect atau gagal update player awal (set_volume /
+    filter mengembalikan 500) ditandai buruk dan dicoba node berikutnya,
+    bukan langsung menyerah. Mengembalikan Player atau None."""
+    for node in daftar_node_sehat():
+        player = None
+        try:
+            player = await asyncio.wait_for(
+                channel.connect(cls=_cls_player_node(node)), timeout=30
+            )
+            player.autoplay = wavelink.AutoPlayMode.partial
+            player.inactive_timeout = (
+                None if state.mode_247 else BATAS_TIDAK_AKTIF_DETIK
+            )
+            await player.set_volume(state.volume)
+            await terapkan_efek(player, state)
+            return player
+        except Exception as e:
+            print(
+                f"[voice] gagal connect/update player di node "
+                f"{getattr(node, 'identifier', '?')}: {type(e).__name__}: {e}"
+            )
+            if isinstance(e, wavelink.LavalinkException):
+                _tandai_node_buruk(node, e)
+            # Bersihkan state voice basi sebelum mencoba node berikut.
+            try:
+                if player is not None:
+                    await player.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+    return None
+
+
 async def pastikan_player(interaction: discord.Interaction) -> wavelink.Player | None:
     """Pastikan bot ada di voice channel yang sama dengan user.
     Mengembalikan wavelink.Player, atau None kalau gagal."""
@@ -1978,65 +2094,89 @@ async def pastikan_player(interaction: discord.Interaction) -> wavelink.Player |
     player = get_player(interaction.guild)
     saluran_player = getattr(player, "channel", None)
     if player and player.connected and saluran_player and saluran_player.id == channel.id:
-        state.channel_teks = interaction.channel
-        await _peringatkan_channel_teks(interaction)
-        return player
-    # Player ada tapi tidak terhubung / di channel lain / state-nya basi
-    # (mis. setelah Lavalink restart, sesi voice bisa nyangkut dan connect
-    # ulang langsung timeout): putuskan dulu supaya state voice bersih.
+        node_player = getattr(player, "node", None)
+        if player.playing or player.paused or _node_sehat(node_player):
+            state.channel_teks = interaction.channel
+            await _peringatkan_channel_teks(interaction)
+            return player
+        # Player diam di node yang ditandai buruk: putuskan supaya
+        # connect ulang memilih node sehat berikutnya.
+        print("[voice] player diam di node buruk, connect ulang ke node sehat")
     if player:
         try:
             await player.disconnect()
         except Exception as e:
             print(f"[voice] gagal disconnect player lama: {e}")
-    if not any(
-        n.status is wavelink.NodeStatus.CONNECTED
-        for n in wavelink.Pool.nodes.values()
-    ):
+    if not daftar_node_sehat():
         await interaction.followup.send(
-            "⏳ Lavalink belum terhubung — tunggu beberapa detik lalu coba lagi ya~",
+            "⏳ Server musiknya lagi bermasalah semua — tunggu sebentar "
+            "lalu coba /play lagi ya~",
             ephemeral=True,
         )
         return None
-    player = None
-    for percobaan in (1, 2):
-        try:
-            player = await asyncio.wait_for(
-                channel.connect(cls=_cls_player_node(node_prioritas())), timeout=30
-            )
-            break
-        except Exception as e:
-            # Kegagalan connect (mis. timeout handshake voice / tidak ada
-            # izin Connect) harus dilaporkan ke log, lalu coba sekali lagi
-            # setelah membersihkan state voice yang basi.
-            print(f"[voice] gagal connect (percobaan {percobaan}): {type(e).__name__}: {e}")
-            traceback.print_exc()
-            player = None
-            lama = get_player(interaction.guild)
-            if lama:
-                try:
-                    await lama.disconnect()
-                except Exception:
-                    pass
-            await asyncio.sleep(1)
+    player = await _sambung_player(channel, state)
     if not player:
         await interaction.followup.send(
             "Tidak bisa masuk voice channel — coba /leave dulu lalu /play lagi ya~",
             ephemeral=True,
         )
         return None
-    # Antrean jalan otomatis ke lagu berikut (tanpa rekomendasi).
-    player.autoplay = wavelink.AutoPlayMode.partial
-    # Mode 24/7: tetap di voice. Tanpa itu, keluar setelah 5 menit diam.
-    player.inactive_timeout = None if state.mode_247 else BATAS_TIDAK_AKTIF_DETIK
-    # wavelink: volume 100 = 100% (skala 0-1000 hanya untuk boost di atas 100%).
-    await player.set_volume(state.volume)
-    # Terapkan lagi efek audio yang aktif di server ini (filter Lavalink
-    # hilang saat player dibuat ulang / Lavalink restart).
-    await terapkan_efek(player, state)
     state.channel_teks = interaction.channel
     await _peringatkan_channel_teks(interaction)
     return player
+
+
+async def _mulai_putar(player, tracks, was_playing, sambung_ulang):
+    """Masukkan tracks ke antrean dan mulai memutar, dengan failover node.
+
+    Kalau player.play gagal (mis. node mengembalikan 500 saat update
+    player), node itu ditandai buruk, embed Now Playing ditahan, bot
+    connect ulang ke node sehat berikutnya dan lagu yang sama dicoba
+    lagi di sana. Mengembalikan (player, True) kalau berhasil mulai /
+    masuk antrean, (player_terakhir, False) kalau semua node gagal."""
+    if was_playing:
+        player.queue.put(tracks)
+        return player, True
+    sisa_tracks = list(tracks)
+    for _percobaan in range(len(DAFTAR_NODE_LAVALINK) + 1):
+        if player is None:
+            return None, False
+        pertama = None
+        try:
+            player.queue.put(sisa_tracks)
+            if len(player.queue) == 0:
+                return player, True
+            pertama = player.queue.get()
+            await player.play(pertama)
+            return player, True
+        except Exception as e:
+            node = getattr(player, "node", None)
+            print(
+                f"[play] gagal mulai di node "
+                f"{getattr(node, 'identifier', '?')}: {type(e).__name__}: {e}"
+            )
+            if isinstance(e, wavelink.LavalinkException):
+                _tandai_node_buruk(node, e)
+            # Selamatkan antrean yang belum diputar untuk node pengganti.
+            sisa_tracks = ([pertama] if pertama is not None else []) + list(
+                player.queue
+            )
+            guild = getattr(player, "guild", None)
+            if guild is not None:
+                # Track bisa sempat start di node error; tahan embed-nya
+                # sampai retry di node sehat benar-benar mulai.
+                get_state(guild.id).tahan_now_playing_sampai = (
+                    time.monotonic() + 15
+                )
+            try:
+                await player.disconnect()
+            except Exception:
+                pass
+            player = await sambung_ulang()
+            if guild is not None:
+                # Retry berikutnya boleh mengirim embed lagi.
+                get_state(guild.id).tahan_now_playing_sampai = 0.0
+    return player, False
 
 
 @bot.tree.error
@@ -2053,8 +2193,16 @@ async def on_app_command_error(interaction: discord.Interaction, error: Exceptio
             pesan = "⛔ Kamu butuh izin **Manage Channels** untuk memakai perintah ini~"
         elif isinstance(error, app_commands.CheckFailure):
             pesan = "⛔ Kamu tidak punya izin untuk memakai perintah ini~"
+        elif isinstance(
+            error, (wavelink.LavalinkException, wavelink.WavelinkException)
+        ):
+            # Error mentah Lavalink tidak ditampilkan ke user.
+            pesan = (
+                "Server musiknya lagi bermasalah — coba /play lagi "
+                "sebentar ya~"
+            )
         else:
-            pesan = f"⚠️ Terjadi error: {error}"
+            pesan = "Ada yang bermasalah — coba lagi sebentar ya~"
         if interaction.response.is_done():
             await interaction.followup.send(pesan, ephemeral=True)
         else:
@@ -2427,10 +2575,16 @@ async def play(interaction: discord.Interaction, masukan: str):
         total = 1
 
     was_playing = player.playing or player.paused
-    player.queue.put(tracks)
-    if not was_playing and len(player.queue) > 0:
-        pertama = player.queue.get()
-        await player.play(pertama)
+    player, berhasil = await _mulai_putar(
+        player, tracks, was_playing,
+        lambda: pastikan_player(interaction),
+    )
+    if not berhasil:
+        await interaction.followup.send(
+            "Server musiknya lagi bermasalah semua — lagunya belum bisa "
+            "diputar, coba /play lagi sebentar ya~"
+        )
+        return
 
     if len(tracks) == 1:
         info = info_track(tracks[0])
@@ -2534,10 +2688,15 @@ class ViewPilihLagu(discord.ui.View):
             return
         isi_extras(track, requester_id=self.requester_id, requester_name=interaction.user.name, sumber="youtube_music")
         was_playing = player.playing or player.paused
-        player.queue.put(track)
-        if not was_playing:
-            pertama = player.queue.get()
-            await player.play(pertama)
+        player, berhasil = await _mulai_putar(
+            player, [track], was_playing,
+            lambda: pastikan_player(interaction),
+        )
+        if not berhasil:
+            await interaction.followup.send(
+                "Server musiknya lagi bermasalah semua — coba lagi sebentar ya~"
+            )
+            return
         info = info_track(track)
         # Nonaktifkan menu pilih di pesan hasil pencarian.
         try:
@@ -2876,7 +3035,16 @@ async def volume(interaction: discord.Interaction, level: int):
     player = get_player(interaction.guild)
     if player:
         # wavelink: volume 100 = 100% — berlaku langsung, juga saat lagu jalan.
-        await player.set_volume(level)
+        try:
+            await player.set_volume(level)
+        except wavelink.LavalinkException as e:
+            _tandai_node_buruk(getattr(player, "node", None), e)
+            await interaction.response.send_message(
+                "Server musiknya lagi bermasalah — volume disimpan, "
+                "berlaku saat lagu berikutnya diputar ya~",
+                ephemeral=True,
+            )
+            return
     await interaction.response.send_message(f"🔊 Volume diatur ke {level}%~")
 
 
@@ -2904,7 +3072,16 @@ async def toggle_efek(interaction: discord.Interaction, nama: str) -> None:
     atribut, label = LABEL_EFEK[nama]
     nyala = not getattr(state, atribut)
     setattr(state, atribut, nyala)
-    await terapkan_efek(player, state)
+    try:
+        await terapkan_efek(player, state)
+    except wavelink.LavalinkException as e:
+        _tandai_node_buruk(getattr(player, "node", None), e)
+        await interaction.response.send_message(
+            "Server musiknya lagi bermasalah — efeknya disimpan, "
+            "berlaku saat lagu berikutnya diputar ya~",
+            ephemeral=True,
+        )
+        return
     status = "dinyalakan ✨" if nyala else "dimatikan"
     await interaction.response.send_message(
         f"🎧 Efek **{label}** {status}~ (efek aktif sekarang: {teks_efek_aktif(state)})"
@@ -3083,60 +3260,33 @@ async def pastikan_player_suara(guild: discord.Guild,
                                 voice_channel: discord.VoiceChannel,
                                 text_channel: discord.abc.Messageable) -> wavelink.Player | None:
     """Versi pastikan_player() untuk konteks chat (tanpa Interaction):
-    pastikan bot join voice_channel yang sama dengan user. Pesan error
-    dikirim ke text_channel (bukan followup interaction)."""
+    pastikan bot join voice_channel yang sama dengan user, dengan
+    failover node yang sama. Pesan error dikirim ke text_channel."""
     state = get_state(guild.id)
     player = get_player(guild)
     saluran_player = getattr(player, "channel", None)
     if player and player.connected and saluran_player and saluran_player.id == voice_channel.id:
-        state.channel_teks = text_channel
-        return player
-    # Player ada tapi tidak terhubung / di channel lain / state-nya basi:
-    # putuskan dulu supaya state voice bersih (pola yang sama seperti
-    # pastikan_player).
+        node_player = getattr(player, "node", None)
+        if player.playing or player.paused or _node_sehat(node_player):
+            state.channel_teks = text_channel
+            return player
     if player:
         try:
             await player.disconnect()
         except Exception as e:
             print(f"[voice] gagal disconnect player lama: {e}")
-    if not any(
-        n.status is wavelink.NodeStatus.CONNECTED
-        for n in wavelink.Pool.nodes.values()
-    ):
+    if not daftar_node_sehat():
         await text_channel.send(
-            "⏳ Lavalink belum terhubung — tunggu beberapa detik lalu coba lagi ya~"
+            "⏳ Server musiknya lagi bermasalah semua — tunggu sebentar "
+            "lalu minta lagi ya~"
         )
         return None
-    player = None
-    for percobaan in (1, 2):
-        try:
-            player = await asyncio.wait_for(
-                voice_channel.connect(cls=_cls_player_node(node_prioritas())), timeout=30
-            )
-            break
-        except Exception as e:
-            print(f"[voice] gagal connect (percobaan {percobaan}): {type(e).__name__}: {e}")
-            traceback.print_exc()
-            player = None
-            lama = get_player(guild)
-            if lama:
-                try:
-                    await lama.disconnect()
-                except Exception:
-                    pass
-            await asyncio.sleep(1)
+    player = await _sambung_player(voice_channel, state)
     if not player:
         await text_channel.send(
             "Tidak bisa masuk voice channel — coba /leave dulu lalu minta lagi ya~"
         )
         return None
-    # Antrean jalan otomatis ke lagu berikut (tanpa rekomendasi).
-    player.autoplay = wavelink.AutoPlayMode.partial
-    # Mode 24/7: tetap di voice. Tanpa itu, keluar setelah 5 menit diam.
-    player.inactive_timeout = None if state.mode_247 else BATAS_TIDAK_AKTIF_DETIK
-    await player.set_volume(state.volume)
-    # Terapkan lagi efek audio yang aktif di server ini.
-    await terapkan_efek(player, state)
     state.channel_teks = text_channel
     return player
 
@@ -3227,10 +3377,16 @@ async def putar_dari_chat(guild: discord.Guild,
         total = 1
 
     was_playing = player.playing or player.paused
-    player.queue.put(tracks)
-    if not was_playing and len(player.queue) > 0:
-        pertama = player.queue.get()
-        await player.play(pertama)
+    player, berhasil = await _mulai_putar(
+        player, tracks, was_playing,
+        lambda: pastikan_player_suara(guild, voice_channel, text_channel),
+    )
+    if not berhasil:
+        await text_channel.send(
+            "Server musiknya lagi bermasalah semua — lagunya belum bisa "
+            "diputar, coba lagi sebentar ya~"
+        )
+        return False
 
     if len(tracks) == 1:
         info = info_track(tracks[0])
@@ -4480,10 +4636,16 @@ async def playlist_putar(interaction: discord.Interaction, nama: str):
         )
         return
     was_playing = player.playing or player.paused
-    player.queue.put(tracks)
-    if not was_playing and len(player.queue) > 0:
-        pertama = player.queue.get()
-        await player.play(pertama)
+    player, berhasil = await _mulai_putar(
+        player, tracks, was_playing,
+        lambda: pastikan_player(interaction),
+    )
+    if not berhasil:
+        await interaction.followup.send(
+            "Server musiknya lagi bermasalah semua — playlist-nya belum "
+            "bisa diputar, coba lagi sebentar ya~"
+        )
+        return
     gagal = len(data["lagu"]) - len(tracks)
     tambahan = f" ({gagal} lagu tidak ketemu)" if gagal else ""
     await interaction.followup.send(
