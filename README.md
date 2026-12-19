@@ -47,7 +47,15 @@ menolak kalau pemilik app tidak berlangganan Premium, jadi jangan andalkan.
 | `/8d` | Nyalakan/matikan efek audio 8D (suara berputar mengelilingi) |
 | `/slowed` | Nyalakan/matikan efek slowed (tempo sedikit lebih lambat) |
 | `/bassboost` | Nyalakan/matikan efek bass boost |
+| `/nightcore` | Nyalakan/matikan efek nightcore (tempo dan pitch naik) |
+| `/vaporwave` | Nyalakan/matikan efek vaporwave (tempo dan pitch turun) |
+| `/karaoke` | Nyalakan/matikan efek karaoke (vokal diredam) |
+| `/tremolo` | Nyalakan/matikan efek tremolo (volume naik-turun) |
 | `/efek` | Lihat efek audio yang sedang aktif |
+| `/seek <waktu>` | Lompat ke posisi lagu (mis. `1:30` atau `90` detik) |
+| `/loop [lagu\|antrean\|mati]` | Ulangi lagu ini / seluruh antrean / matikan loop |
+| `/shuffle` | Acak urutan lagu di antrean |
+| `/mode247` | Mode 24/7: bot tetap di voice channel walau antrean habis (tanpa itu, keluar setelah 5 menit tidak memutar apa pun) |
 | `/cari <judul>` | Cari lagu, lalu pilih dari 5 hasil (judul + artis + durasi) |
 | `/autoplay` | Nyalakan/matikan autoplay (lanjut lagu mirip saat antrean habis) |
 | `/lirik [judul]` | Lihat lirik lagu yang sedang diputar, atau cari lirik lagu (sumber: LRCLIB, ada tombol pindah halaman) |

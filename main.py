@@ -23,7 +23,11 @@
 #   /leaderboard - leaderboard global: total jam memutar musik
 #   /lirik [judul] - lihat lirik lagu yang sedang diputar / cari lirik (LRCLIB)
 #   /volume <0-100> - atur volume (berlaku langsung, juga saat lagu jalan)
-#   /8d /slowed /bassboost - efek audio (toggle)   /efek - lihat efek aktif
+#   /8d /slowed /bassboost /nightcore /vaporwave /karaoke /tremolo
+#        - efek audio (toggle)   /efek - lihat efek aktif
+#   /seek <waktu> - lompat ke posisi lagu (mis. 1:30 atau 90)
+#   /loop [lagu|antrean|mati] - ulangi lagu/antrean   /shuffle - acak antrean
+#   /mode247 - bot tetap di voice channel (24/7)
 #   Panel "Sedang Diputar" punya tombol TEKS seperti referensi pengguna
 #   (bot Hadeh): baris atas Previous, Pause, Skip, Stop; baris bawah
 #   Shuffle, Repeat, Queue — biru saat idle, hijau saat aktif (Repeat
@@ -411,6 +415,13 @@ class GuildState:
     efek_8d: bool = False
     efek_slowed: bool = False
     efek_bassboost: bool = False
+    efek_nightcore: bool = False
+    efek_vaporwave: bool = False
+    efek_karaoke: bool = False
+    efek_tremolo: bool = False
+    # /mode247: True = bot tetap di voice channel walau antrean habis /
+    # channel kosong. False = keluar sendiri setelah 5 menit tidak aktif.
+    mode_247: bool = False
     # Riwayat lagu untuk tombol Previous (lagu yang sudah diputar, terlama dulu).
     riwayat: list = field(default_factory=list)
     lagu_saat_ini: wavelink.Playable | None = None
@@ -733,6 +744,18 @@ GAIN_BASSBOOST = [0.4, 0.35, 0.2, 0.1] + [0.0] * 11
 # Reverb sempat ditambahkan lalu DIHAPUS atas permintaan user (2 Des 2026).
 SLOWED_SPEED = 0.9
 SLOWED_PITCH = 0.95
+# Nightcore: tempo + pitch naik. Vaporwave: tempo + pitch turun jauh.
+# Keduanya timescale seperti slowed, jadi kalau digabung faktornya dikalikan.
+NIGHTCORE_SPEED = 1.25
+NIGHTCORE_PITCH = 1.25
+VAPORWAVE_SPEED = 0.8
+VAPORWAVE_PITCH = 0.8
+# Karaoke: redam vokal di tengah (level Lavalink bawaan).
+# Tremolo: volume naik-turun berkala.
+TREMOLO_FREKUENSI = 2.0
+TREMOLO_KEDALAMAN = 0.5
+# Tanpa mode 24/7, bot keluar voice setelah sekian detik tidak memutar apa pun.
+BATAS_TIDAK_AKTIF_DETIK = 300
 
 
 async def terapkan_efek(player: wavelink.Player, state: GuildState) -> None:
@@ -740,8 +763,22 @@ async def terapkan_efek(player: wavelink.Player, state: GuildState) -> None:
     f = wavelink.Filters()
     if state.efek_8d:
         f.rotation.set(rotation_hz=0.2)
+    speed = pitch = 1.0
     if state.efek_slowed:
-        f.timescale.set(speed=SLOWED_SPEED, pitch=SLOWED_PITCH, rate=1.0)
+        speed *= SLOWED_SPEED
+        pitch *= SLOWED_PITCH
+    if state.efek_nightcore:
+        speed *= NIGHTCORE_SPEED
+        pitch *= NIGHTCORE_PITCH
+    if state.efek_vaporwave:
+        speed *= VAPORWAVE_SPEED
+        pitch *= VAPORWAVE_PITCH
+    if speed != 1.0 or pitch != 1.0:
+        f.timescale.set(speed=speed, pitch=pitch, rate=1.0)
+    if state.efek_karaoke:
+        f.karaoke.set(level=1.0, mono_level=1.0, filter_band=220.0, filter_width=100.0)
+    if state.efek_tremolo:
+        f.tremolo.set(frequency=TREMOLO_FREKUENSI, depth=TREMOLO_KEDALAMAN)
     if state.efek_bassboost:
         f.equalizer.set(
             bands=[{"band": n, "gain": g} for n, g in enumerate(GAIN_BASSBOOST)]
@@ -757,6 +794,14 @@ def teks_efek_aktif(state: GuildState) -> str:
         aktif.append("Slowed")
     if state.efek_bassboost:
         aktif.append("BassBoost")
+    if state.efek_nightcore:
+        aktif.append("Nightcore")
+    if state.efek_vaporwave:
+        aktif.append("Vaporwave")
+    if state.efek_karaoke:
+        aktif.append("Karaoke")
+    if state.efek_tremolo:
+        aktif.append("Tremolo")
     return ", ".join(aktif) if aktif else "tidak ada"
 
 
@@ -1889,6 +1934,24 @@ async def on_wavelink_track_stuck(payload: wavelink.TrackStuckEventPayload):
         _lb_selesai(payload.player.guild.id)
 
 
+@bot.event
+async def on_wavelink_inactive_player(player: wavelink.Player):
+    """Antrean habis dan bot lama tidak memutar apa pun: keluar voice,
+    kecuali mode 24/7 server itu sedang nyala."""
+    if not player or not player.guild:
+        return
+    state = get_state(player.guild.id)
+    if state.mode_247:
+        return
+    print(f"[voice] keluar karena tidak aktif guild={player.guild.id}")
+    try:
+        await atur_status_voice(player, None)
+        await player.disconnect()
+    except Exception as e:
+        print(f"[voice] gagal keluar saat tidak aktif: {e}")
+    reset_panel_musik(player.guild.id)
+
+
 async def _peringatkan_channel_teks(interaction: discord.Interaction) -> None:
     """Beri tahu user (ephemeral) kalau bot tidak bisa kirim pesan di channel
     tempat /play dipakai — kartu Now Playing tidak akan muncul di sana
@@ -1966,6 +2029,8 @@ async def pastikan_player(interaction: discord.Interaction) -> wavelink.Player |
         return None
     # Antrean jalan otomatis ke lagu berikut (tanpa rekomendasi).
     player.autoplay = wavelink.AutoPlayMode.partial
+    # Mode 24/7: tetap di voice. Tanpa itu, keluar setelah 5 menit diam.
+    player.inactive_timeout = None if state.mode_247 else BATAS_TIDAK_AKTIF_DETIK
     # wavelink: volume 100 = 100% (skala 0-1000 hanya untuk boost di atas 100%).
     await player.set_volume(state.volume)
     # Terapkan lagi efek audio yang aktif di server ini (filter Lavalink
@@ -2817,8 +2882,19 @@ async def volume(interaction: discord.Interaction, level: int):
     await interaction.response.send_message(f"🔊 Volume diatur ke {level}%~")
 
 
+LABEL_EFEK = {
+    "8d": ("efek_8d", "8D"),
+    "slowed": ("efek_slowed", "Slowed"),
+    "bassboost": ("efek_bassboost", "BassBoost"),
+    "nightcore": ("efek_nightcore", "Nightcore"),
+    "vaporwave": ("efek_vaporwave", "Vaporwave"),
+    "karaoke": ("efek_karaoke", "Karaoke"),
+    "tremolo": ("efek_tremolo", "Tremolo"),
+}
+
+
 async def toggle_efek(interaction: discord.Interaction, nama: str) -> None:
-    """Nyalakan/matikan satu efek audio. Dipakai /8d, /slowed, /bassboost."""
+    """Nyalakan/matikan satu efek audio (semua command efek memakai ini)."""
     state = get_state(interaction.guild_id)
     player = get_player(interaction.guild)
     if not player or not player.connected:
@@ -2827,15 +2903,9 @@ async def toggle_efek(interaction: discord.Interaction, nama: str) -> None:
             ephemeral=True,
         )
         return
-    if nama == "8d":
-        state.efek_8d = not state.efek_8d
-        label, nyala = "8D", state.efek_8d
-    elif nama == "slowed":
-        state.efek_slowed = not state.efek_slowed
-        label, nyala = "Slowed", state.efek_slowed
-    else:
-        state.efek_bassboost = not state.efek_bassboost
-        label, nyala = "BassBoost", state.efek_bassboost
+    atribut, label = LABEL_EFEK[nama]
+    nyala = not getattr(state, atribut)
+    setattr(state, atribut, nyala)
     await terapkan_efek(player, state)
     status = "dinyalakan ✨" if nyala else "dimatikan"
     await interaction.response.send_message(
@@ -2858,12 +2928,165 @@ async def efek_bassboost(interaction: discord.Interaction):
     await toggle_efek(interaction, "bassboost")
 
 
+@bot.tree.command(name="nightcore", description="Nyalakan/matikan efek nightcore (tempo dan pitch naik)")
+async def efek_nightcore(interaction: discord.Interaction):
+    await toggle_efek(interaction, "nightcore")
+
+
+@bot.tree.command(name="vaporwave", description="Nyalakan/matikan efek vaporwave (tempo dan pitch turun)")
+async def efek_vaporwave(interaction: discord.Interaction):
+    await toggle_efek(interaction, "vaporwave")
+
+
+@bot.tree.command(name="karaoke", description="Nyalakan/matikan efek karaoke (vokal diredam)")
+async def efek_karaoke(interaction: discord.Interaction):
+    await toggle_efek(interaction, "karaoke")
+
+
+@bot.tree.command(name="tremolo", description="Nyalakan/matikan efek tremolo (volume naik-turun)")
+async def efek_tremolo(interaction: discord.Interaction):
+    await toggle_efek(interaction, "tremolo")
+
+
+def _parse_waktu_seek(teks: str) -> int | None:
+    """Ubah "90", "1:30", atau "1:02:03" jadi detik. None kalau tidak valid."""
+    bagian = teks.strip().split(":")
+    if not 1 <= len(bagian) <= 3:
+        return None
+    try:
+        angka = [int(b) for b in bagian]
+    except ValueError:
+        return None
+    if any(a < 0 for a in angka):
+        return None
+    if len(angka) > 1 and any(a >= 60 for a in angka[1:]):
+        return None
+    detik = 0
+    for a in angka:
+        detik = detik * 60 + a
+    return detik
+
+
+@bot.tree.command(name="seek", description="Lompat ke posisi tertentu di lagu yang sedang diputar")
+@app_commands.describe(waktu="Posisi tujuan, mis. 1:30 atau 90 (detik)")
+async def seek_cmd(interaction: discord.Interaction, waktu: str):
+    player = get_player(interaction.guild)
+    if not player or not player.current or not (player.playing or player.paused):
+        await interaction.response.send_message(
+            "Tidak ada lagu yang sedang diputar~", ephemeral=True
+        )
+        return
+    if getattr(player.current, "is_stream", False):
+        await interaction.response.send_message(
+            "Lagu siaran langsung tidak bisa di-seek ya~", ephemeral=True
+        )
+        return
+    detik = _parse_waktu_seek(waktu)
+    if detik is None:
+        await interaction.response.send_message(
+            "Format waktunya tidak kebaca — contoh: `/seek 1:30` atau `/seek 90` ya~",
+            ephemeral=True,
+        )
+        return
+    durasi = (player.current.length or 0) // 1000
+    if durasi and detik >= durasi:
+        await interaction.response.send_message(
+            f"Lagu ini durasinya {format_durasi(durasi)} — seek harus sebelum itu ya~",
+            ephemeral=True,
+        )
+        return
+    await player.seek(detik * 1000)
+    await interaction.response.send_message(
+        f"⏩ Lompat ke **{format_durasi(detik)}**~"
+    )
+
+
+@bot.tree.command(name="loop", description="Ulangi lagu ini / seluruh antrean / matikan loop")
+@app_commands.describe(mode="lagu, antrean, atau mati (kosongkan untuk berganti berurutan)")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="Lagu ini", value="lagu"),
+    app_commands.Choice(name="Seluruh antrean", value="antrean"),
+    app_commands.Choice(name="Mati", value="mati"),
+])
+async def loop_cmd(interaction: discord.Interaction, mode: app_commands.Choice[str] | None = None):
+    player = get_player(interaction.guild)
+    if not player or not player.connected:
+        await interaction.response.send_message(
+            "Aku tidak sedang di voice channel — putar lagu dulu dengan /play ya~",
+            ephemeral=True,
+        )
+        return
+    if mode is None:
+        player.queue.mode = MODE_LOOP_BERIKUTNYA[player.queue.mode]
+    else:
+        player.queue.mode = {
+            "lagu": wavelink.QueueMode.loop,
+            "antrean": wavelink.QueueMode.loop_all,
+            "mati": wavelink.QueueMode.normal,
+        }[mode.value]
+    await interaction.response.send_message(
+        f"🔁 Loop: **{TEKS_MODE_LOOP[player.queue.mode]}**~"
+    )
+
+
+@bot.tree.command(name="shuffle", description="Acak urutan lagu di antrean")
+async def shuffle_cmd(interaction: discord.Interaction):
+    player = get_player(interaction.guild)
+    if not player or not player.connected:
+        await interaction.response.send_message(
+            "Aku tidak sedang di voice channel — putar lagu dulu dengan /play ya~",
+            ephemeral=True,
+        )
+        return
+    if len(player.queue) < 2:
+        await interaction.response.send_message(
+            "Antreannya kurang dari 2 lagu, tidak ada yang diacak~", ephemeral=True
+        )
+        return
+    player.queue.shuffle()
+    await interaction.response.send_message(
+        f"🔀 Antrean diacak ({len(player.queue)} lagu)~"
+    )
+
+
+@bot.tree.command(name="mode247", description="Mode 24/7: bot tetap di voice channel walau antrean habis")
+async def mode247_cmd(interaction: discord.Interaction):
+    state = get_state(interaction.guild_id)
+    state.mode_247 = not state.mode_247
+    player = get_player(interaction.guild)
+    if state.mode_247:
+        # Kalau user di voice dan bot belum masuk, sekalian masuk dan menetap.
+        if (not player or not player.connected) and interaction.user.voice \
+                and interaction.user.voice.channel:
+            await interaction.response.defer()
+            player = await pastikan_player(interaction)
+            if not player:
+                state.mode_247 = False
+                return
+            await interaction.followup.send(
+                "🕐 Mode **24/7 nyala** — aku menetap di voice channel ini~"
+            )
+            return
+        if player:
+            player.inactive_timeout = None
+        await interaction.response.send_message(
+            "🕐 Mode **24/7 nyala** — aku tetap di voice walau antrean habis~"
+        )
+    else:
+        if player:
+            player.inactive_timeout = BATAS_TIDAK_AKTIF_DETIK
+        await interaction.response.send_message(
+            "🕐 Mode **24/7 mati** — aku keluar voice setelah 5 menit tidak memutar apa pun."
+        )
+
+
 @bot.tree.command(name="efek", description="Lihat efek audio yang sedang aktif")
 async def efek_status(interaction: discord.Interaction):
     state = get_state(interaction.guild_id)
     await interaction.response.send_message(
         "🎧 **Efek audio yang aktif:** " + teks_efek_aktif(state) + "\n"
-        "Gunakan /8d, /slowed, atau /bassboost untuk menyalakan/mematikan efek."
+        "Gunakan /8d, /slowed, /bassboost, /nightcore, /vaporwave, /karaoke, "
+        "atau /tremolo untuk menyalakan/mematikan efek."
     )
 
 
@@ -2915,7 +3138,11 @@ def embed_bantuan() -> discord.Embed:
             "🎵 `/nowplaying` — Info lagu yang sedang diputar\n"
             "🏆 `/leaderboard` — Leaderboard global: siapa yang paling lama memutar musik\n"
             "🔊 `/volume <0-100>` — Atur volume\n"
-            "🎧 `/8d` • `/slowed` • `/bassboost` — Nyalakan/matikan efek audio\n"
+            "⏩ `/seek <waktu>` — Lompat ke posisi lagu (mis. 1:30)\n"
+            "🔁 `/loop [lagu|antrean|mati]` — Ulangi lagu / antrean\n"
+            "🔀 `/shuffle` — Acak urutan antrean\n"
+            "🕐 `/mode247` — Bot tetap di voice channel (24/7)\n"
+            "🎧 `/8d` • `/slowed` • `/bassboost` • `/nightcore` • `/vaporwave` • `/karaoke` • `/tremolo` — Nyalakan/matikan efek audio\n"
             "🎧 `/efek` — Lihat efek audio yang sedang aktif\n"
             "🔍 `/cari <judul>` — Cari lagu, lalu pilih dari hasil (judul + artis)\n"
             "🔁 `/autoplay` — Nyalakan/matikan autoplay (lanjut lagu mirip saat antrean habis)\n"
@@ -3011,6 +3238,8 @@ async def pastikan_player_suara(guild: discord.Guild,
         return None
     # Antrean jalan otomatis ke lagu berikut (tanpa rekomendasi).
     player.autoplay = wavelink.AutoPlayMode.partial
+    # Mode 24/7: tetap di voice. Tanpa itu, keluar setelah 5 menit diam.
+    player.inactive_timeout = None if state.mode_247 else BATAS_TIDAK_AKTIF_DETIK
     await player.set_volume(state.volume)
     # Terapkan lagi efek audio yang aktif di server ini.
     await terapkan_efek(player, state)
