@@ -7,9 +7,10 @@
 #   skip / pause dan mengelola antrean — jadi jalur audionya sama dengan
 #   bot musik besar seperti Jockie Music.
 #   Multi-node Lavalink (16 Des 2026): bot terhubung ke beberapa node
-#   sekaligus (utama dari env, MilloHost, Vinster, Lavalink sendiri);
-#   play memakai node sehat berprioritas tertinggi, jadi satu node mati
-#   tidak mematikan musik. jaga_node menyambung ulang node yang putus.
+#   sekaligus (Jirayu prioritas pertama sejak 20 Des 2026, lalu utama
+#   dari env, MilloHost, Vinster, Lavalink sendiri); play memakai node
+#   sehat berprioritas tertinggi, jadi satu node mati tidak mematikan
+#   musik. jaga_node menyambung ulang node yang putus.
 #   Tidak ada restart otomatis terjadwal (dihapus 16 Des 2026 atas permintaan
 #   pengguna; restart harian berulang kali memicu error).
 #
@@ -115,15 +116,19 @@ LAVALINK_SCHEME = os.getenv("LAVALINK_SCHEME", "http")
 LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "ashuna-lavalink-pass")
 LAVALINK_OWN_PASSWORD = os.getenv("LAVALINK_OWN_PASSWORD", "ashuna-lavalink-pass")
 
-# Multi-node Lavalink, urutan = prioritas. Node utama dari env (sekarang
-# TriniumHost), lalu node publik Lavalink murni yang sudah dites hidup
+# Multi-node Lavalink, urutan = prioritas. Jirayu prioritas pertama
+# (permintaan Dika 20 Des 2026), lalu node utama dari env (sekarang
+# TriniumHost), node publik Lavalink murni yang sudah dites hidup
 # (16 Des 2026: version + pencarian judul + link YouTube langsung),
-# terakhir Lavalink sendiri di Railway. Password node publik di bawah
+# terakhir Lavalink sendiri di Railway. Node cadangan tidak dihapus:
+# kalau Jirayu down, failover pindah ke node sehat berikutnya dan
+# Jirayu ditandai buruk sementara. Password node publik di bawah
 # adalah password publik yang diumumkan penyedianya, bukan rahasia.
 # Kalau node utama dari env sama dengan Lavalink sendiri, entri cadangan
 # terakhir dibuang supaya tidak ada node ganda.
 def _daftar_node_lavalink() -> list[tuple[str, str, str]]:
     daftar = [
+        ("jirayu", "http://lavalink.jirayu.net:13592", "youshallnotpass"),
         ("utama", f"{LAVALINK_SCHEME}://{LAVALINK_HOST}:{LAVALINK_PORT}",
          LAVALINK_PASSWORD),
         ("millohost", "https://lava-v4.millohost.my.id:443",
